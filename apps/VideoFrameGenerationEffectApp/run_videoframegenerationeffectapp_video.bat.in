@@ -1,99 +1,95 @@
 @ECHO OFF
 SETLOCAL
 SET "PATH=@OPENCV_PATH_STR@;@NVVFX_DYNAMIC_LIBRARY_DIRS@;%PATH%"
+CALL :PARSE_ARGS %1 || EXIT /B 2
+
+REM Usage: run_videoframegenerationeffectapp_video.bat [--high-quality]
+REM   (default)       The app writes each H.264 MP4 directly through OpenCV.
+REM   --high-quality  The app writes a lossless ULRG AVI, then FFmpeg encodes it to H.264 MP4. See README.md.
+REM
+REM Each example below is one line: CALL :RUN <input video> <output.mp4> <app arguments> || EXIT /B 1
+REM To run a single example, put REM in front of the others. To change an example, edit its line.
+REM :RUN passes --in_file and --out_file to the app (plus --codec=ULRG with --high-quality), so leave them out of <app arguments>.
 
 SET "INPUT_VIDEO=input_vfg.mp4"
 REM Due to OpenCV limitations in processing 10-bit video, the sample app supports 10-bit input through images only. To process 10-bit video, replace its OpenCV video decoding path with a decoder that preserves 10-bit frame data and pass those frames to the SDK.
-IF /I "%~1"=="--high-quality" GOTO HIGH_QUALITY
-IF NOT "%~1"=="" IF /I NOT "%~1"=="--high-quality" (
+
+REM Multiplier mode
+CALL :RUN "%INPUT_VIDEO%" output_vfg_multiplier.mp4 --mode=medium --multiplier=4 || EXIT /B 1
+
+REM Timestep mode
+CALL :RUN "%INPUT_VIDEO%" output_vfg_timesteps.mp4 --mode=medium --timesteps=0.3,0.5,0.8 || EXIT /B 1
+
+REM Multiplier mode with CPU pinned memory
+CALL :RUN "%INPUT_VIDEO%" output_vfg_pinned_memory.mp4 --mode=medium --multiplier=4 --use_pinned_memory=true || EXIT /B 1
+
+EXIT /B 0
+
+REM ----------------------------------------------------------------------------
+REM Helpers. Changing the examples above does not require edits below this line.
+REM ----------------------------------------------------------------------------
+
+:PARSE_ARGS
+SET "HIGH_QUALITY="
+IF /I "%~1"=="--high-quality" SET "HIGH_QUALITY=1"
+IF NOT "%~1"=="" IF NOT DEFINED HIGH_QUALITY (
   ECHO Usage: %~nx0 [--high-quality]
   EXIT /B 2
 )
-
-REM Default video examples -- write H.264 directly through OpenCV.
-DEL /Q "output_vfg_multiplier.mp4" 2>NUL
-VideoFrameGenerationEffectApp.exe --in_file="%INPUT_VIDEO%" --out_file=output_vfg_multiplier.mp4 --mode=medium --multiplier=4
-IF ERRORLEVEL 1 (
-  ECHO VideoFrameGenerationEffectApp failed in multiplier mode
-  DEL /Q "output_vfg_multiplier.mp4" 2>NUL
-  EXIT /B 1
-)
-CALL :VALIDATE_OUTPUT "output_vfg_multiplier.mp4" SUGGEST_FFMPEG
-IF ERRORLEVEL 1 EXIT /B 1
-ECHO Output video: "output_vfg_multiplier.mp4" was created successfully.
-
-DEL /Q "output_vfg_timesteps.mp4" 2>NUL
-VideoFrameGenerationEffectApp.exe --in_file="%INPUT_VIDEO%" --out_file=output_vfg_timesteps.mp4 --mode=medium --timesteps=0.3,0.5,0.8
-IF ERRORLEVEL 1 (
-  ECHO VideoFrameGenerationEffectApp failed in timestep mode
-  DEL /Q "output_vfg_timesteps.mp4" 2>NUL
-  EXIT /B 1
-)
-CALL :VALIDATE_OUTPUT "output_vfg_timesteps.mp4" SUGGEST_FFMPEG
-IF ERRORLEVEL 1 EXIT /B 1
-ECHO Output video: "output_vfg_timesteps.mp4" was created successfully.
-
-DEL /Q "output_vfg_pinned_memory.mp4" 2>NUL
-VideoFrameGenerationEffectApp.exe --in_file="%INPUT_VIDEO%" --out_file=output_vfg_pinned_memory.mp4 --mode=medium --multiplier=4 --use_pinned_memory=true
-IF ERRORLEVEL 1 (
-  ECHO VideoFrameGenerationEffectApp failed in pinned-memory mode
-  DEL /Q "output_vfg_pinned_memory.mp4" 2>NUL
-  EXIT /B 1
-)
-CALL :VALIDATE_OUTPUT "output_vfg_pinned_memory.mp4" SUGGEST_FFMPEG
-IF ERRORLEVEL 1 EXIT /B 1
-ECHO Output video: "output_vfg_pinned_memory.mp4" was created successfully.
 EXIT /B 0
 
-:HIGH_QUALITY
-REM High-quality video examples -- write lossless intermediates and encode with FFmpeg.
-DEL /Q "output_vfg_multiplier_temp.avi" 2>NUL
-VideoFrameGenerationEffectApp.exe --in_file="%INPUT_VIDEO%" --out_file=output_vfg_multiplier_temp.avi --codec=ULRG --mode=medium --multiplier=4
-IF ERRORLEVEL 1 (
-  ECHO VideoFrameGenerationEffectApp failed in multiplier mode
-  DEL /Q "output_vfg_multiplier_temp.avi" 2>NUL
+:RUN
+SET "OUTPUT_VIDEO=%~2"
+IF /I "%~f1"=="%~f2" (
+  ECHO The output "%~2" must be a different file from the input.
   EXIT /B 1
 )
-CALL :ENCODE_OUTPUT "output_vfg_multiplier_temp.avi" "output_vfg_multiplier.mp4"
-IF ERRORLEVEL 1 EXIT /B 1
+REM APP_ARGS holds every argument after <output.mp4>, unchanged. These SETs are unquoted so a quoted input path can contain "&".
+SET APP_ARGS=%*
+CALL SET APP_ARGS=%%APP_ARGS:*%1=%%
+CALL SET APP_ARGS=%%APP_ARGS:*%2=%%
+IF DEFINED HIGH_QUALITY GOTO RUN_HIGH_QUALITY
 
-DEL /Q "output_vfg_timesteps_temp.avi" 2>NUL
-VideoFrameGenerationEffectApp.exe --in_file="%INPUT_VIDEO%" --out_file=output_vfg_timesteps_temp.avi --codec=ULRG --mode=medium --timesteps=0.3,0.5,0.8
-IF ERRORLEVEL 1 (
-  ECHO VideoFrameGenerationEffectApp failed in timestep mode
-  DEL /Q "output_vfg_timesteps_temp.avi" 2>NUL
+REM Default path -- write H.264 directly through OpenCV.
+DEL /Q "%OUTPUT_VIDEO%" 2>NUL
+VideoFrameGenerationEffectApp.exe --in_file="%~1" %APP_ARGS% --out_file="%OUTPUT_VIDEO%"
+IF NOT "%ERRORLEVEL%"=="0" (
+  ECHO VideoFrameGenerationEffectApp failed with exit code %ERRORLEVEL% while creating "%OUTPUT_VIDEO%"
+  DEL /Q "%OUTPUT_VIDEO%" 2>NUL
   EXIT /B 1
 )
-CALL :ENCODE_OUTPUT "output_vfg_timesteps_temp.avi" "output_vfg_timesteps.mp4"
-IF ERRORLEVEL 1 EXIT /B 1
-
-DEL /Q "output_vfg_pinned_memory_temp.avi" 2>NUL
-VideoFrameGenerationEffectApp.exe --in_file="%INPUT_VIDEO%" --out_file=output_vfg_pinned_memory_temp.avi --codec=ULRG --mode=medium --multiplier=4 --use_pinned_memory=true
-IF ERRORLEVEL 1 (
-  ECHO VideoFrameGenerationEffectApp failed in pinned-memory mode
-  DEL /Q "output_vfg_pinned_memory_temp.avi" 2>NUL
-  EXIT /B 1
-)
-CALL :ENCODE_OUTPUT "output_vfg_pinned_memory_temp.avi" "output_vfg_pinned_memory.mp4"
-IF ERRORLEVEL 1 EXIT /B 1
+CALL :VALIDATE_OUTPUT "%OUTPUT_VIDEO%" SUGGEST_FFMPEG || EXIT /B 1
+ECHO Output video: "%OUTPUT_VIDEO%" was created successfully.
 EXIT /B 0
 
-:ENCODE_OUTPUT
-CALL :VALIDATE_OUTPUT "%~1" CHECK_DEPENDENCIES
-IF ERRORLEVEL 1 EXIT /B 1
-DEL /Q "%~2" 2>NUL
-REM Encode the lossless intermediate as H.264.
-ffmpeg.exe -hide_banner -loglevel error -y -i "%~1" -map 0:v:0 -c:v libx264 -crf 1 -pix_fmt yuv420p -an -movflags +faststart "%~2"
-IF ERRORLEVEL 1 (
-  ECHO ffmpeg failed while creating "%~2"
-  DEL /Q "%~2" 2>NUL
+:RUN_HIGH_QUALITY
+REM High-quality path -- write a lossless intermediate, then encode it as H.264 with FFmpeg.
+WHERE ffmpeg.exe >NUL 2>&1 || (
+  ECHO ffmpeg.exe was not found in this folder or on PATH. --high-quality needs FFmpeg to encode the output.
+  ECHO Review README.md and install the required dependencies before using --high-quality.
   EXIT /B 1
 )
-CALL :VALIDATE_OUTPUT "%~2"
-IF ERRORLEVEL 1 EXIT /B 1
-
-DEL /Q "%~1"
-ECHO Output video: "%~2" was created successfully.
+REM The intermediate goes next to the output under a name that is not taken yet, so no existing file is replaced or deleted.
+:PICK_TEMP_NAME
+SET "TEMP_VIDEO=%~dpn2_temp_%RANDOM%.avi"
+IF EXIST "%TEMP_VIDEO%" GOTO PICK_TEMP_NAME
+VideoFrameGenerationEffectApp.exe --in_file="%~1" %APP_ARGS% --out_file="%TEMP_VIDEO%" --codec=ULRG
+IF NOT "%ERRORLEVEL%"=="0" (
+  ECHO VideoFrameGenerationEffectApp failed with exit code %ERRORLEVEL% while creating "%TEMP_VIDEO%"
+  DEL /Q "%TEMP_VIDEO%" 2>NUL
+  EXIT /B 1
+)
+CALL :VALIDATE_OUTPUT "%TEMP_VIDEO%" CHECK_DEPENDENCIES || EXIT /B 1
+DEL /Q "%OUTPUT_VIDEO%" 2>NUL
+ffmpeg.exe -hide_banner -loglevel error -y -i "%TEMP_VIDEO%" -map 0:v:0 -c:v libx264 -crf 1 -pix_fmt yuv420p -an -movflags +faststart "%OUTPUT_VIDEO%"
+IF NOT "%ERRORLEVEL%"=="0" (
+  ECHO ffmpeg failed with exit code %ERRORLEVEL% while creating "%OUTPUT_VIDEO%"
+  DEL /Q "%OUTPUT_VIDEO%" "%TEMP_VIDEO%" 2>NUL
+  EXIT /B 1
+)
+DEL /Q "%TEMP_VIDEO%"
+CALL :VALIDATE_OUTPUT "%OUTPUT_VIDEO%" || EXIT /B 1
+ECHO Output video: "%OUTPUT_VIDEO%" was created successfully.
 EXIT /B 0
 
 :VALIDATE_OUTPUT

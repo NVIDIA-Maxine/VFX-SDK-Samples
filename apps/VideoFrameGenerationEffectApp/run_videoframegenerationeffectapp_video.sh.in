@@ -2,13 +2,75 @@
 
 . ./setup_env.sh
 
-INPUT_VIDEO=input_vfg.mp4
-# Due to OpenCV limitations in processing 10-bit video, the sample app supports 10-bit input through images only. To process 10-bit video, replace its OpenCV video decoding path with a decoder that preserves 10-bit frame data and pass those frames to the SDK.
+# Usage: ./run_videoframegenerationeffectapp_video.sh [--high-quality]
+#   (default)       The app writes each H.264 MP4 directly through OpenCV.
+#   --high-quality  The app writes a lossless ULRG AVI, then FFmpeg encodes it to H.264 MP4. See README.md.
+#
+# Each example below is one line: run <input video> <output.mp4> <app arguments> || exit 1
+# To run a single example, put # in front of the others. To change an example, edit its line.
+# run passes --in_file and --out_file to the app (plus --codec=ULRG with --high-quality), so leave them out of <app arguments>.
 
-if [ -n "${1:-}" ] && [ "$1" != "--high-quality" ]; then
-    echo "Usage: $0 [--high-quality]"
-    exit 2
-fi
+examples() {
+    INPUT_VIDEO=input_vfg.mp4
+    # Due to OpenCV limitations in processing 10-bit video, the sample app supports 10-bit input through images only. To process 10-bit video, replace its OpenCV video decoding path with a decoder that preserves 10-bit frame data and pass those frames to the SDK.
+
+    # Multiplier mode
+    run "$INPUT_VIDEO" output_vfg_multiplier.mp4 --mode=medium --multiplier=4 || exit 1
+
+    # Timestep mode
+    run "$INPUT_VIDEO" output_vfg_timesteps.mp4 --mode=medium --timesteps=0.3,0.5,0.8 || exit 1
+
+    # Multiplier mode with CPU pinned memory
+    run "$INPUT_VIDEO" output_vfg_pinned_memory.mp4 --mode=medium --multiplier=4 --use_pinned_memory=true || exit 1
+}
+
+# ----------------------------------------------------------------------------
+# Helpers. Changing the examples above does not require edits below this line.
+# ----------------------------------------------------------------------------
+
+run() {
+    input_video=$1
+    output_video=$2
+    shift 2
+
+    if [ "$input_video" -ef "$output_video" ]; then
+        echo "The output \"$output_video\" must be a different file from the input."
+        return 1
+    fi
+
+    if [ -z "$high_quality" ]; then
+        # Default path -- write H.264 directly through OpenCV.
+        rm -f "$output_video"
+        if ! ./VideoFrameGenerationEffectApp --in_file="$input_video" "$@" --out_file="$output_video"; then
+            echo "VideoFrameGenerationEffectApp failed while creating \"$output_video\""
+            rm -f "$output_video"
+            return 1
+        fi
+        validate_output "$output_video" suggest_ffmpeg || return 1
+        echo "Output video: \"$output_video\" was created successfully."
+        return 0
+    fi
+
+    # High-quality path -- write a lossless intermediate, then encode it as H.264 with FFmpeg.
+    if ! command -v ffmpeg >/dev/null 2>&1; then
+        echo "ffmpeg was not found on PATH. --high-quality needs FFmpeg to encode the output."
+        echo "Review README.md and install the required dependencies before using --high-quality."
+        return 1
+    fi
+    # The intermediate goes next to the output under a name that is not taken yet, so no existing file is replaced or deleted.
+    temp_video=${output_video%.*}_temp_$$.avi
+    attempt=0
+    while [ -e "$temp_video" ]; do
+        attempt=$((attempt + 1))
+        temp_video=${output_video%.*}_temp_$$_$attempt.avi
+    done
+    if ! ./VideoFrameGenerationEffectApp --in_file="$input_video" "$@" --out_file="$temp_video" --codec=ULRG; then
+        echo "VideoFrameGenerationEffectApp failed while creating \"$temp_video\""
+        rm -f "$temp_video"
+        return 1
+    fi
+    encode_output "$temp_video" "$output_video"
+}
 
 encode_output() {
     temp_video=$1
@@ -24,12 +86,12 @@ encode_output() {
         -movflags +faststart \
         "$output_video"; then
         echo "ffmpeg failed while creating \"$output_video\""
-        rm -f "$output_video"
+        rm -f "$output_video" "$temp_video"
         return 1
     fi
+    rm -f "$temp_video"
 
     validate_output "$output_video" || return 1
-    rm -f "$temp_video"
     echo "Output video: \"$output_video\" was created successfully."
 }
 
@@ -42,7 +104,7 @@ validate_output() {
     fi
     if [ ! -s "$output_path" ]; then
         echo "Expected output \"$output_path\" is empty"
-        if [ "$validation_action" = true ]; then
+        if [ "$validation_action" = suggest_ffmpeg ]; then
             echo "Consider rerunning this script with --high-quality to encode the output with FFmpeg."
             echo "Review README.md and install the required dependencies before using --high-quality."
         fi
@@ -54,86 +116,10 @@ validate_output() {
     fi
 }
 
-if [ -z "${1:-}" ]; then
-    # Default video examples -- write H.264 directly through OpenCV.
-    rm -f output_vfg_multiplier.mp4
-    if ! ./VideoFrameGenerationEffectApp \
-        --in_file="$INPUT_VIDEO" \
-        --out_file=output_vfg_multiplier.mp4 \
-        --mode=medium \
-        --multiplier=4; then
-        echo "VideoFrameGenerationEffectApp failed in multiplier mode"
-        rm -f output_vfg_multiplier.mp4
-        exit 1
-    fi
-    validate_output output_vfg_multiplier.mp4 true || exit 1
-    echo "Output video: \"output_vfg_multiplier.mp4\" was created successfully."
-
-    rm -f output_vfg_timesteps.mp4
-    if ! ./VideoFrameGenerationEffectApp \
-        --in_file="$INPUT_VIDEO" \
-        --out_file=output_vfg_timesteps.mp4 \
-        --mode=medium \
-        --timesteps=0.3,0.5,0.8; then
-        echo "VideoFrameGenerationEffectApp failed in timestep mode"
-        rm -f output_vfg_timesteps.mp4
-        exit 1
-    fi
-    validate_output output_vfg_timesteps.mp4 true || exit 1
-    echo "Output video: \"output_vfg_timesteps.mp4\" was created successfully."
-
-    rm -f output_vfg_pinned_memory.mp4
-    if ! ./VideoFrameGenerationEffectApp \
-        --in_file="$INPUT_VIDEO" \
-        --out_file=output_vfg_pinned_memory.mp4 \
-        --mode=medium \
-        --multiplier=4 \
-        --use_pinned_memory=true; then
-        echo "VideoFrameGenerationEffectApp failed in pinned-memory mode"
-        rm -f output_vfg_pinned_memory.mp4
-        exit 1
-    fi
-    validate_output output_vfg_pinned_memory.mp4 true || exit 1
-    echo "Output video: \"output_vfg_pinned_memory.mp4\" was created successfully."
-else
-    # High-quality video examples -- write lossless intermediates and encode with FFmpeg.
-    rm -f output_vfg_multiplier_temp.avi
-    if ! ./VideoFrameGenerationEffectApp \
-        --in_file="$INPUT_VIDEO" \
-        --out_file=output_vfg_multiplier_temp.avi \
-        --codec=ULRG \
-        --mode=medium \
-        --multiplier=4; then
-        echo "VideoFrameGenerationEffectApp failed in multiplier mode"
-        rm -f output_vfg_multiplier_temp.avi
-        exit 1
-    fi
-    encode_output output_vfg_multiplier_temp.avi output_vfg_multiplier.mp4 || exit 1
-
-    rm -f output_vfg_timesteps_temp.avi
-    if ! ./VideoFrameGenerationEffectApp \
-        --in_file="$INPUT_VIDEO" \
-        --out_file=output_vfg_timesteps_temp.avi \
-        --codec=ULRG \
-        --mode=medium \
-        --timesteps=0.3,0.5,0.8; then
-        echo "VideoFrameGenerationEffectApp failed in timestep mode"
-        rm -f output_vfg_timesteps_temp.avi
-        exit 1
-    fi
-    encode_output output_vfg_timesteps_temp.avi output_vfg_timesteps.mp4 || exit 1
-
-    rm -f output_vfg_pinned_memory_temp.avi
-    if ! ./VideoFrameGenerationEffectApp \
-        --in_file="$INPUT_VIDEO" \
-        --out_file=output_vfg_pinned_memory_temp.avi \
-        --codec=ULRG \
-        --mode=medium \
-        --multiplier=4 \
-        --use_pinned_memory=true; then
-        echo "VideoFrameGenerationEffectApp failed in pinned-memory mode"
-        rm -f output_vfg_pinned_memory_temp.avi
-        exit 1
-    fi
-    encode_output output_vfg_pinned_memory_temp.avi output_vfg_pinned_memory.mp4 || exit 1
+# Shell functions must be defined before they are called, so the script starts here.
+if [ -n "${1:-}" ] && [ "$1" != "--high-quality" ]; then
+    echo "Usage: $0 [--high-quality]"
+    exit 2
 fi
+high_quality=${1:-}
+examples

@@ -32,6 +32,7 @@
 
 #include "nvCVOpenCV.h"
 #include "unicodeUtf8Utils.h"
+#include "imageIO.h"
 #include "nvVFXDenoising.h"
 #include "nvVideoEffects.h"
 #include "opencv2/opencv.hpp"
@@ -544,7 +545,7 @@ FXApp::Err FXApp::processImage(const char* inFile, const char* outFile) {
   NvVFX_StateObjectHandle state = nullptr;
 
   if (!_eff) return errEffect;
-  _srcImg = cv::imread(inFile);
+  _srcImg = ReadImage(inFile);
   if (!_srcImg.data) return errRead;
 
   BAIL_IF_ERR(vfxErr = allocBuffers(_srcImg.cols, _srcImg.rows));
@@ -562,7 +563,7 @@ FXApp::Err FXApp::processImage(const char* inFile, const char* outFile) {
 
   if (outFile && outFile[0]) {
     if (IsLossyImageFile(outFile)) fprintf(stderr, "WARNING: JPEG output file format will reduce image quality\n");
-    if (!cv::imwrite(outFile, _dstImg)) {
+    if (!WriteImage(outFile, _dstImg)) {
       printf("Error writing: \"%s\"\n", outFile);
       return errWrite;
     }
@@ -581,8 +582,11 @@ FXApp::Err FXApp::processMovie(const char* inFile, const char* outFile) {
   CUstream stream = 0;
   FXApp::Err appErr = errNone;
   bool ok;
+  TempFileRemover input_link;
   cv::VideoCapture reader;
   cv::VideoWriter writer;
+  std::string native_output;  // Name the writer uses; renamed to outFile at the end if they differ.
+  bool rename_output = false;
   NvCV_Status vfxErr;
   unsigned frameNum;
   VideoInfo info;
@@ -592,7 +596,12 @@ FXApp::Err FXApp::processMovie(const char* inFile, const char* outFile) {
   if (inFile && !inFile[0]) inFile = nullptr;  // Set file paths to NULL if zero length
 
   if (!FLAG_webcam && inFile) {
-    reader.open(inFile);
+    const std::string native_input = Utf8ToAnsiPath(inFile, &input_link.name);
+    if (native_input.empty()) {
+      printf("Error: Could not open video: \"%s\": the path cannot be expressed in the system code page\n", inFile);
+      return errRead;
+    }
+    reader.open(native_input);
   } else {
     appErr = initCamera(reader);
     if (appErr != errNone) return appErr;
@@ -615,8 +624,11 @@ FXApp::Err FXApp::processMovie(const char* inFile, const char* outFile) {
 
   if (outFile && !outFile[0]) outFile = nullptr;
   if (outFile) {
-    ok = writer.open(outFile, StringToFourcc(FLAG_codec), info.frameRate, cv::Size(_dstVFX.width, _dstVFX.height));
+    native_output = Utf8ToAnsiWritePath(outFile, &rename_output);
+    ok = !native_output.empty() && writer.open(native_output, StringToFourcc(FLAG_codec), info.frameRate,
+                                               cv::Size(_dstVFX.width, _dstVFX.height));
     if (!ok) {
+      rename_output = false;
       printf("Cannot open \"%s\" for video writing\n", outFile);
       outFile = nullptr;
       if (!_show) return errWrite;
@@ -661,6 +673,15 @@ FXApp::Err FXApp::processMovie(const char* inFile, const char* outFile) {
   reader.release();
   if (outFile) writer.release();
 bail:
+  if (rename_output) {
+    writer.release();
+    if (!AnsiRenameToUtf8(native_output.c_str(), outFile)) {
+      // Keep the written video under its temporary name rather than delete the only copy.
+      printf("Error: could not rename \"%s\" to \"%s\"; the output is left in \"%s\"\n",
+             native_output.c_str(), outFile, native_output.c_str());
+      if (NVCV_SUCCESS == vfxErr) vfxErr = NVCV_ERR_WRITE;
+    }
+  }
   if (state) NvVFX_DeallocateState(_eff, state);  // release state memory
   return appErrFromVfxStatus(vfxErr);
 }
@@ -675,6 +696,7 @@ static int SamplesMain(int argc, char** argv) {
     Usage();
     return 0;
   }
+  if (FLAG_debug || FLAG_verbose) printf("Running DenoiseEffectApp\n");
   if (nErrs) std::cerr << nErrs << " command line syntax problems\n";
 
   {

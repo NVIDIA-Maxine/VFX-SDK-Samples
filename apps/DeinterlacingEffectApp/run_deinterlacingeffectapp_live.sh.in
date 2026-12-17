@@ -1,0 +1,10 @@
+#!/bin/sh
+
+. ./setup_env.sh
+
+DeinterlacingEffectApp \
+        --model_dir="$_VFX_MODELS" \
+        --in_file=input_deinterlace.mp4 \
+        --field_order=tff \
+        --mode=field \
+        --show "$@"

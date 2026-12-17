@@ -28,7 +28,6 @@ runs AI relighitng to produce an output video file.
 source setup_env.sh
 
 ./RelightingTritonClientApp                   
-    --use_triton
     --in_file="input_100_250_frames.mp4"    
     --in_hdr="vkl_mid.hdr"                  
     --in_bg="input1.jpg"                    
@@ -42,20 +41,20 @@ Command-Line Arguments for the Relighting Triton Client Application
 | Argument                       | Description |
 |--------------------------------|-------------|
 | `--autorotate[={true\|false}]` | Automatically rotate the environment |
-| `--bg_mode=<n>`                | Background mode: `0`=src `1`=srcBlur `2`=HDR `3`=bgImg `4`=bgImgBlur |
 | `--cam_res=[<width>x]<height>` | Specify resolution as height or width x height |
 | `--codec=<fourcc>`             | The fourcc code for the desired codec (default `avc1`) |
 | `--debug[={true\|false}]`      | Print extra debugging information |
 | `--help[={true\|false}]`       | Print help message |
 | `--in_bg=<file\|color>`        | Use the specified file (png or jpg) or color (gray or 0xRRGGBB) for the background |
-| `--in_file=<file>`             | Specify input source file (image or video) |
+| `--in_file=<file>`             | Specify input source file (video) |
 | `--in_hdr=<file>`              | Specify input HDR file (hdr or exr) or directory, for illumination. |
-| `--in_mat=<file>`              | Specify input matte file. Only supported when processing images.<br><br>If not specified, or when processing videos/webcam, AIGS is run |
 | `--log=<file>`                 | Log SDK errors to a file, "stderr" or "" (default stderr) |
 | `--log_level=<N>`              | The desired log level: {`0`, `1`, `2`, `3`} = {FATAL, ERROR, WARNING, INFO}, respectively (default `1`) |
+| `--mode=<N>`                   | Background mode: `1`=sharp src, `2`=blurred src, `3`=sharp user input, `4`=blurred user input, `5`=sharp HDR, `6`=blurred HDR (default `1`) |
 | `--model_dir=<path>`           | The path to the directory that contains the .trtmodel files |
 | `--out_dir=<dir>`              | Set the output directory. Must use in conjunction with --out_file to create an output file  |
 | `--out_file=<file>`            | Specify an output video file |
+| `--out_mat=<file>`             | Specify an output mask of the input source file |
 | `--pan=<num>`                  | Set the initial pan angle, in degrees (default `-90`) |
 | `--rotation_rate=<N>`          | The auto-rotation rate, in degrees per second |
 | `--show_mode=<mode>`           | Options: `output`, `input` |
@@ -63,7 +62,6 @@ Command-Line Arguments for the Relighting Triton Client Application
 | `--verbose[={true\|false}]`    | Verbose output |
 | `--vfov=<num>`                 | Set the initial vertical field of view, in degrees (default `60`) |
 | `--webcam[={true\|false}]`     | Use a webcam as the input, rather than a file |
-| `--use_triton[={true\|false}]` | Use Triton server inference |
 | `--url=<URL>`                  | URL to the Triton server |
 | `--grpc[={true\|false}]`       | Use gRPC for data transfer to the Triton server instead of CUDA shared memory. |
 

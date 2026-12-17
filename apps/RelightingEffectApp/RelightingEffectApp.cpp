@@ -32,6 +32,7 @@
 
 #include "nvCVOpenCV.h"
 #include "unicodeUtf8Utils.h"
+#include "imageIO.h"
 #include "nvVFXBackgroundBlur.h"
 #include "nvVFXGreenScreen.h"
 #include "nvVFXRelighting.h"
@@ -388,7 +389,7 @@ static NvCV_Status ReadImage(const char* file, NvCVImage_PixelFormat fmt, NvCVIm
   if (fmt > NVCV_YA) flags |= cv::IMREAD_COLOR;
   if (typ != NVCV_U8) flags |= cv::IMREAD_ANYDEPTH;
   if (fmt >= NVCV_RGBA) flags |= cv::IMREAD_ANYCOLOR;
-  ocv = cv::imread(file, flags);
+  ocv = ReadImage(file, flags);  // UTF-8 path; cv::imread would use the ANSI code page on Windows
   BAIL_IF_NULL(ocv.data, err, NVCV_ERR_READ);
   NVWrapperForCVMat(&ocv, &nvc);
   if (fmt == NVCV_FORMAT_UNKNOWN) fmt = nvc.pixelFormat;
@@ -981,7 +982,7 @@ RelightApp::Err RelightApp::processImage(const std::string& in_file, const std::
   BAIL_IF_ERR(err = NvVFX_CreateEffect(NVVFX_FX_RELIGHTING, &m_relightEff));
 
   // Read input source image
-  cv_img = cv::imread(in_file);
+  cv_img = ReadImage(in_file);
   if (!cv_img.data) {
     printf("Cannot read input file \"%s\"\n", in_file.c_str());
     return errRead;
@@ -1110,7 +1111,7 @@ RelightApp::Err RelightApp::processImage(const std::string& in_file, const std::
     (void)cv::waitKey(3000);
   }
 
-  if (!out_file.empty() && !cv::imwrite(out_file, cv_img)) {
+  if (!out_file.empty() && !WriteImage(out_file, cv_img)) {
     printf("Error writing: \"%s\"\n", out_file.c_str());
     return errWrite;
   }
@@ -1125,8 +1126,11 @@ RelightApp::Err RelightApp::processMovie(const std::string& in_file, const std::
   const char win_name[] = "OutputWindow";
   RelightApp::Err app_err = errNone;
   bool use_nominal_framerate = false;  // used for autorotate
+  TempFileRemover input_link;
   cv::VideoCapture src_reader;
   cv::VideoWriter writer;
+  std::string native_output;  // Name the writer uses; renamed to out_file at the end if they differ.
+  bool rename_output = false;
   NvCV_Status err;
   unsigned frame_num;
   VideoInfo src_info;
@@ -1138,7 +1142,13 @@ RelightApp::Err RelightApp::processMovie(const std::string& in_file, const std::
 
   // Read input source image/webcam
   if (!FLAG_webcam && !in_file.empty()) {
-    src_reader.open(in_file);
+    const std::string native_input = Utf8ToAnsiPath(in_file.c_str(), &input_link.name);
+    if (native_input.empty()) {
+      printf("Error: Could not open video: \"%s\": the path cannot be expressed in the system code page\n",
+             in_file.c_str());
+      return errRead;
+    }
+    src_reader.open(native_input);
   } else {
     app_err = initCamera(src_reader);
     if (app_err != errNone) return app_err;
@@ -1195,10 +1205,14 @@ RelightApp::Err RelightApp::processMovie(const std::string& in_file, const std::
   CVWrapperForNvCVImage(&m_cDst, &m_cvOutput);  // m_cvOutput is an alias for m_cDst
 
   // If output file is specified, open a writer for writing the output video
-  if (!out_file.empty() && !writer.open(out_file, StringToFourcc(FLAG_codec), src_info.frameRate,
-                                        cv::Size(src_info.width, src_info.height))) {
-    printf("Cannot open \"%s\" for video writing\n", out_file.c_str());
-    if (!FLAG_show) return errWrite;
+  if (!out_file.empty()) {
+    native_output = Utf8ToAnsiWritePath(out_file.c_str(), &rename_output);
+    if (native_output.empty() || !writer.open(native_output, StringToFourcc(FLAG_codec), src_info.frameRate,
+                                              cv::Size(src_info.width, src_info.height))) {
+      rename_output = false;
+      printf("Cannot open \"%s\" for video writing\n", out_file.c_str());
+      if (!FLAG_show) return errWrite;
+    }
   }
 
   // Set input and output parameters
@@ -1331,9 +1345,25 @@ RelightApp::Err RelightApp::processMovie(const std::string& in_file, const std::
 bail:
   src_reader.release();
   if (writer.isOpened()) writer.release();
+  if (rename_output) {
+    if (!AnsiRenameToUtf8(native_output.c_str(), out_file.c_str())) {
+      // Keep the written video under its temporary name rather than delete the only copy.
+      printf("Error: could not rename \"%s\" to \"%s\"; the output is left in \"%s\"\n",
+             native_output.c_str(), out_file.c_str(), native_output.c_str());
+      if (NVCV_SUCCESS == err) err = NVCV_ERR_WRITE;
+    }
+  }
   if (FLAG_show) cv::destroyWindow(win_name);
   cleanup();
   return app_errFromVfxStatus(err);
+}
+
+// Prepend the output directory, if one was given, to a relative output file name
+static std::string ApplyOutDir(const std::string& file) {
+  if (file.empty() || FLAG_outDir.empty()) return file;
+  if (file[0] == '/' || file[0] == '\\' || (file.size() > 1 && file[1] == ':')) return file;  // already absolute
+  const char last = FLAG_outDir.back();
+  return FLAG_outDir + (last == '/' || last == '\\' ? "" : "/") + file;
 }
 
 static int SamplesMain(int argc, char** argv) {
@@ -1345,6 +1375,7 @@ static int SamplesMain(int argc, char** argv) {
   if (nErrs == NVCV_ERR_HELP) {
     return 0;  // Usage() already printed in ParseMyArgs
   }
+  if (FLAG_debug || FLAG_verbose) printf("Running RelightingEffectApp\n");
   if (nErrs) {
     try {
       std::cerr << nErrs << " command line syntax problems\n";
@@ -1379,6 +1410,7 @@ static int SamplesMain(int argc, char** argv) {
     std::cerr << "Please specify --out_file=XXX or --show\n";
     ++nErrs;
   }
+  FLAG_outFile = ApplyOutDir(FLAG_outFile);
   if (FLAG_bgMode < BGMODE_SRC || FLAG_bgMode > BGMODE_BG_BLURRED) {
     std::cerr << "--bg_mode must be in the range [0, 4]\n";
     ++nErrs;

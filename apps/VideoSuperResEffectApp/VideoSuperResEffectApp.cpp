@@ -32,6 +32,7 @@
 
 #include "nvCVOpenCV.h"
 #include "unicodeUtf8Utils.h"
+#include "imageIO.h"
 #include "nvVFXVideoSuperRes.h"
 #include "nvVideoEffects.h"
 #include "opencv2/opencv.hpp"
@@ -101,7 +102,7 @@ static const char* GetVSRModeName(unsigned int mode) {
   return "Unknown";
 }
 
-bool FLAG_debug = false, FLAG_verbose = false, FLAG_show = false, FLAG_progress = false, FLAG_webcam = false,
+bool FLAG_verbose = false, FLAG_show = false, FLAG_progress = false, FLAG_webcam = false,
      FLAG_usePinnedMemory = false;
 int FLAG_mode = 0, FLAG_logLevel = NVCV_LOG_ERROR;
 float FLAG_strength = 1.0f;
@@ -194,8 +195,7 @@ static void Usage() {
       "  --log_level=<N>            the desired log level: {0, 1, 2, 3} = {FATAL, ERROR, WARNING, INFO}, respectively "
       "(default 1)\n"
       "  --use_pinned_memory[=(true|false)]  use NVCV_CPU_PINNED memory for the input and output image.\n"
-      "  --verbose                  verbose output\n"
-      "  --debug                    print extra debugging information\n");
+      "  --verbose                  verbose output\n");
 }
 
 static int ParseMyArgs(int argc, char** argv) {
@@ -220,7 +220,6 @@ static int ParseMyArgs(int argc, char** argv) {
                 GetFlagArgVal("model_dir", arg, &FLAG_modelDir) ||                 //
                 GetFlagArgVal("codec", arg, &FLAG_codec) ||                        //
                 GetFlagArgVal("progress", arg, &FLAG_progress) ||                  //
-                GetFlagArgVal("debug", arg, &FLAG_debug) ||                        //
                 GetFlagArgVal("use_pinned_memory", arg, &FLAG_usePinnedMemory) ||  //
                 GetFlagArgVal("log", arg, &FLAG_log) ||                            //
                 GetFlagArgVal("log_level", arg, &FLAG_logLevel))) {
@@ -383,6 +382,7 @@ struct FXApp {
 
   FXApp() {
     _eff = nullptr;
+    _cudaStream = nullptr;
     _inited = false;
     _showFPS = false;
     _progress = false;
@@ -397,6 +397,7 @@ struct FXApp {
   }
   ~FXApp() {
     NvVFX_DestroyEffect(_eff);
+    if (_cudaStream)       NvVFX_CudaStreamDestroy(_cudaStream);
     if (_srcGpuBuf.pixels) NvCVImage_Dealloc(&_srcGpuBuf);
     if (_dstGpuBuf.pixels) NvCVImage_Dealloc(&_dstGpuBuf);
     if (_tmpVFX.pixels)    NvCVImage_Dealloc(&_tmpVFX);
@@ -418,6 +419,7 @@ struct FXApp {
   const char* errorStringFromCode(Err code);
 
   NvVFX_Handle _eff;
+  CUstream _cudaStream;
   cv::Mat _srcImg;
   cv::Mat _dstImg;
   NvCVImage _srcGpuBuf;
@@ -563,6 +565,7 @@ void FXApp::drawVSRMode(cv::Mat& img) {
 FXApp::Err FXApp::createEffect(const char* modelDir) {
   NvCV_Status vfxErr;
   BAIL_IF_ERR(vfxErr = NvVFX_CreateEffect(NVVFX_FX_VIDEO_SUPER_RES, &_eff));
+  BAIL_IF_ERR(vfxErr = NvVFX_CudaStreamCreate(&_cudaStream));
 bail:
   return appErrFromVfxStatus(vfxErr);
 }
@@ -618,6 +621,14 @@ NvCV_Status FXApp::allocBuffers(unsigned width, unsigned height) {
     dstHeight = std::stoi(FLAG_resolution);
     dstWidth = _srcImg.cols * dstHeight / _srcImg.rows;
   }
+  if (FLAG_mode >= 8 && FLAG_mode <= 15 && (dstWidth != _srcImg.cols || dstHeight != _srcImg.rows)) {
+    fprintf(stderr,
+            "Error: Q%d (%s) requires matching input and output resolutions; input %dx%d, requested output %dx%d. "
+            "Use --resolution=%dx%d.\n",
+            FLAG_mode, GetVSRModeName(FLAG_mode), _srcImg.cols, _srcImg.rows, dstWidth, dstHeight,
+            _srcImg.cols, _srcImg.rows);
+    return NVCV_ERR_PARAMETER;
+  }
   _dstImg.create(dstHeight, dstWidth, _srcImg.type());  // dst CPU
   BAIL_IF_NULL(_dstImg.data, vfxErr, NVCV_ERR_MEMORY);
   if (_srcImg.depth() == CV_16U) {
@@ -650,20 +661,19 @@ bail:
 }
 
 FXApp::Err FXApp::processImage(const char* inFile, const char* outFile) {
-  CUstream stream = 0;
   NvCV_Status vfxErr;
   float inputScale, outputScale;
   _currentMode = FLAG_mode;
 
   if (!_eff) return errEffect;
   // Read with ANYDEPTH so 16-bit TIFF/PNG sources are preserved as CV_16UC3.
-  _srcImg = cv::imread(inFile, cv::IMREAD_ANYDEPTH | cv::IMREAD_COLOR);
+  _srcImg = ReadImage(inFile, cv::IMREAD_ANYDEPTH | cv::IMREAD_COLOR);
   if (!_srcImg.data) return errRead;
 
   BAIL_IF_ERR(vfxErr = allocBuffers(_srcImg.cols, _srcImg.rows));
   GetTransferScales(&_srcGpuBuf, _srcImg.depth(), &inputScale, &outputScale);
 
-  BAIL_IF_ERR(vfxErr = NvCVImage_Transfer(&_srcVFX, &_srcGpuBuf, inputScale, stream, &_tmpVFX));
+  BAIL_IF_ERR(vfxErr = NvCVImage_Transfer(&_srcVFX, &_srcGpuBuf, inputScale, _cudaStream, &_tmpVFX));
 
   vfxErr = NvVFX_SetU32(_eff, NVVFX_IMAGE_ENCODING_MODE,
       (_srcGpuBuf.pixelFormat == NVCV_RGB10A2) ? NVVFX_IMAGE_ENCODING_RGB10A2 : NVVFX_IMAGE_ENCODING_RGB8);
@@ -671,7 +681,7 @@ FXApp::Err FXApp::processImage(const char* inFile, const char* outFile) {
   if (vfxErr != NVCV_SUCCESS && vfxErr != NVCV_ERR_SELECTOR) goto bail;
   BAIL_IF_ERR(vfxErr = NvVFX_SetImage(_eff, NVVFX_INPUT_IMAGE, &_srcGpuBuf));
   BAIL_IF_ERR(vfxErr = NvVFX_SetImage(_eff, NVVFX_OUTPUT_IMAGE, &_dstGpuBuf));
-  BAIL_IF_ERR(vfxErr = NvVFX_SetCudaStream(_eff, NVVFX_CUDA_STREAM, stream));
+  BAIL_IF_ERR(vfxErr = NvVFX_SetCudaStream(_eff, NVVFX_CUDA_STREAM, _cudaStream));
 
   vfxErr = NvVFX_SetU32(_eff, NVVFX_QUALITY_LEVEL, (unsigned int)FLAG_mode);
   // Not all features support this selector; silently continue if it is not available.
@@ -682,7 +692,8 @@ FXApp::Err FXApp::processImage(const char* inFile, const char* outFile) {
 
   BAIL_IF_ERR(vfxErr = NvVFX_Load(_eff));
   BAIL_IF_ERR(vfxErr = NvVFX_Run(_eff, 0));
-  BAIL_IF_ERR(vfxErr = NvCVImage_Transfer(&_dstGpuBuf, &_dstVFX, outputScale, stream, &_tmpVFX));
+  BAIL_IF_ERR(vfxErr = NvCVImage_Transfer(&_dstGpuBuf, &_dstVFX, outputScale, _cudaStream, &_tmpVFX));
+  if (_cudaStream) BAIL_IF_ERR(vfxErr = NvVFX_CudaStreamSynchronize(_cudaStream));
 
   if (outFile && outFile[0]) {
     if (IsLossyImageFile(outFile)) {
@@ -691,7 +702,7 @@ FXApp::Err FXApp::processImage(const char* inFile, const char* outFile) {
       else
         fprintf(stderr, "WARNING: JPEG output file format will reduce image quality\n");
     }
-    if (!cv::imwrite(outFile, _dstImg)) {
+    if (!WriteImage(outFile, _dstImg)) {
       printf("Error writing: \"%s\"\n", outFile);
       return errWrite;
     }
@@ -706,11 +717,13 @@ bail:
 }
 
 FXApp::Err FXApp::processMovie(const char* inFile, const char* outFile) {
-  CUstream stream = 0;
   FXApp::Err appErr = errNone;
   bool ok;
+  TempFileRemover input_link;
   cv::VideoCapture reader;
   cv::VideoWriter writer;
+  std::string native_output;  // Name the writer uses; renamed to outFile at the end if they differ.
+  bool rename_output = false;
   NvCV_Status vfxErr;
   unsigned frameNum;
   _currentMode = FLAG_mode;
@@ -720,7 +733,12 @@ FXApp::Err FXApp::processMovie(const char* inFile, const char* outFile) {
   if (inFile && !inFile[0]) inFile = nullptr;  // Set file paths to NULL if zero length
 
   if (!FLAG_webcam && inFile) {
-    reader.open(inFile);
+    const std::string native_input = Utf8ToAnsiPath(inFile, &input_link.name);
+    if (native_input.empty()) {
+      printf("Error: Could not open video: \"%s\": the path cannot be expressed in the system code page\n", inFile);
+      return errRead;
+    }
+    reader.open(native_input);
   } else {
     appErr = initCamera(reader);
     if (appErr != errNone) return appErr;
@@ -745,8 +763,11 @@ FXApp::Err FXApp::processMovie(const char* inFile, const char* outFile) {
   if (outFile) {
     // Output is always 8-bit compressed video (default codec: H.264). Even if a 10-bit
     // source were decoded correctly, cv::VideoWriter does not support 10-bit output.
-    ok = writer.open(outFile, StringToFourcc(FLAG_codec), info.frameRate, cv::Size(_dstVFX.width, _dstVFX.height));
+    native_output = Utf8ToAnsiWritePath(outFile, &rename_output);
+    ok = !native_output.empty() && writer.open(native_output, StringToFourcc(FLAG_codec), info.frameRate,
+                                               cv::Size(_dstVFX.width, _dstVFX.height));
     if (!ok) {
+      rename_output = false;
       printf("Cannot open \"%s\" for video writing\n", outFile);
       outFile = nullptr;
       if (!_show) return errWrite;
@@ -756,7 +777,7 @@ FXApp::Err FXApp::processMovie(const char* inFile, const char* outFile) {
   isUpscale = !(_srcVFX.width == _dstVFX.width && _srcVFX.height == _dstVFX.height);
   BAIL_IF_ERR(vfxErr = NvVFX_SetImage(_eff, NVVFX_INPUT_IMAGE, &_srcGpuBuf));
   BAIL_IF_ERR(vfxErr = NvVFX_SetImage(_eff, NVVFX_OUTPUT_IMAGE, &_dstGpuBuf));
-  BAIL_IF_ERR(vfxErr = NvVFX_SetCudaStream(_eff, NVVFX_CUDA_STREAM, stream));
+  BAIL_IF_ERR(vfxErr = NvVFX_SetCudaStream(_eff, NVVFX_CUDA_STREAM, _cudaStream));
 
   vfxErr = NvVFX_SetU32(_eff, NVVFX_QUALITY_LEVEL, (unsigned int)_currentMode);
   // Not all features support this selector; silently continue if it is not available.
@@ -775,12 +796,13 @@ FXApp::Err FXApp::processMovie(const char* inFile, const char* outFile) {
     }
 
     if (_enableEffect) {
-      BAIL_IF_ERR(vfxErr = NvCVImage_Transfer(&_srcVFX, &_srcGpuBuf, inputScale, stream, &_tmpVFX));
+      BAIL_IF_ERR(vfxErr = NvCVImage_Transfer(&_srcVFX, &_srcGpuBuf, inputScale, _cudaStream, &_tmpVFX));
       BAIL_IF_ERR(vfxErr = NvVFX_Run(_eff, 0));
-      BAIL_IF_ERR(vfxErr = NvCVImage_Transfer(&_dstGpuBuf, &_dstVFX, outputScale, stream, &_tmpVFX));
+      BAIL_IF_ERR(vfxErr = NvCVImage_Transfer(&_dstGpuBuf, &_dstVFX, outputScale, _cudaStream, &_tmpVFX));
     } else {
-      BAIL_IF_ERR(vfxErr = NvCVImage_Transfer(&_srcVFX, &_dstVFX, 1.f / 255.f, stream, &_tmpVFX));
+      BAIL_IF_ERR(vfxErr = NvCVImage_Transfer(&_srcVFX, &_dstVFX, 1.f / 255.f, _cudaStream, &_tmpVFX));
     }
+    if (_cudaStream) BAIL_IF_ERR(vfxErr = NvVFX_CudaStreamSynchronize(_cudaStream));
 
     if (outFile) writer.write(_dstImg);
 
@@ -825,6 +847,15 @@ FXApp::Err FXApp::processMovie(const char* inFile, const char* outFile) {
   reader.release();
   if (outFile) writer.release();
 bail:
+  if (rename_output) {
+    writer.release();
+    if (!AnsiRenameToUtf8(native_output.c_str(), outFile)) {
+      // Keep the written video under its temporary name rather than delete the only copy.
+      printf("Error: could not rename \"%s\" to \"%s\"; the output is left in \"%s\"\n",
+             native_output.c_str(), outFile, native_output.c_str());
+      if (NVCV_SUCCESS == vfxErr) vfxErr = NVCV_ERR_WRITE;
+    }
+  }
   return appErrFromVfxStatus(vfxErr);
 }
 

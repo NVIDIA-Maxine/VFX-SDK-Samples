@@ -1,8 +1,8 @@
 @ECHO OFF
 REM Package a headerless RGB10A2 .r10 into a playable HDR10-tagged HEVC .mp4 via
-REM ffmpeg. ffmpeg is a SOFT dependency: if it is missing or too old this script
-REM prints a single non-fatal warning and exits 5 (soft-skip), leaving the .r10
-REM in place.
+REM ffmpeg. ffmpeg is a SOFT dependency: if it is missing, too old, or built
+REM without a libx265 that supports yuv420p10le this script prints a single
+REM non-fatal warning and exits 5 (soft-skip), leaving the .r10 in place.
 REM
 REM Usage:
 REM   package_hdr10.bat <r10_path> <width> <height> [framerate]
@@ -10,9 +10,9 @@ REM
 REM Exit codes:
 REM   0  packaged (.mp4 written, non-empty, HDR10-tagged)
 REM   2  bad arguments
-REM   3  missing or unreadable raw input .r10
-REM   4  ffmpeg was invoked but the encode failed
-REM   5  soft-skip: ffmpeg missing or too old (no .mp4 written)
+REM   3  missing, unreadable, empty, or too-small raw input .r10
+REM   4  ffmpeg failed, or produced a missing/empty .mp4
+REM   5  soft-skip: ffmpeg missing, too old, or without a 10-bit libx265 (no .mp4 written)
 REM
 REM framerate defaults to 30; single-frame image outputs should pass 1 so the
 REM still is held for ~1 s in HDR10 players.
@@ -46,6 +46,35 @@ IF NOT EXIST "%R10%" (
     echo [package_hdr10]        ^(this is package_hdr10's mandatory input; TrueHDREffectApp was expected to write it^) 1>&2
     EXIT /B 3
 )
+FOR %%A IN ("%R10%") DO IF %%~zA EQU 0 (
+    echo [package_hdr10] ERROR: input .r10 is empty: %R10% 1>&2
+    EXIT /B 3
+)
+
+REM File-size sanity check (input-first: validate before probing ffmpeg so bad
+REM inputs are flagged even in soft-skip environments).
+SET "SIZE_MSG="
+SET "SIZE_ERR="
+SET "PKG_R10=%R10%"
+SET "PKG_W=%W%"
+SET "PKG_H=%H%"
+FOR /F "usebackq delims=" %%B IN (`powershell -NoProfile -Command "$w = $env:PKG_W -as [int64]; $h = $env:PKG_H -as [int64]; if ($w -le 0 -or $h -le 0) { return }; $bpf = $w * $h * 4; $b = (Get-Item -LiteralPath $env:PKG_R10).Length; $r = [int64]$b %% $bpf; $fc = ([int64]$b - $r) / $bpf; if ($fc -eq 0) { 'TOOSMALL ' + $b + ' ' + $bpf } elseif ($r -ne 0) { 'MISMATCH ' + $b + ' ' + $bpf + ' ' + $fc + ' ' + $r }"`) DO SET "SIZE_MSG=%%B"
+IF DEFINED SIZE_MSG (
+    FOR /F "tokens=1,2,3,4,5" %%A IN ("%SIZE_MSG%") DO (
+        IF "%%A"=="TOOSMALL" (
+            echo [package_hdr10] ERROR: %R10% is only %%B bytes but %W%x%H% RGB10A2 needs ^>= %%C bytes/frame. 1>&2
+            echo [package_hdr10]        Check that width/height match TrueHDREffectApp's actual output. 1>&2
+            SET "SIZE_ERR=1"
+        )
+        IF "%%A"=="MISMATCH" (
+            echo [package_hdr10] WARNING: %R10% is %%B bytes, not a whole multiple of %W%x%H%x4=%%C bytes/frame ^(%%D full frames + %%E trailing bytes^). 1>&2
+            echo [package_hdr10]          If the resulting .mp4 looks garbled, verify width/height match what TrueHDREffectApp wrote. 1>&2
+        )
+    )
+)
+REM EXIT /B inside the nested FOR block above doesn't propagate; exit here.
+IF DEFINED SIZE_ERR EXIT /B 3
+
 WHERE ffmpeg >NUL 2>&1
 IF ERRORLEVEL 1 (
     echo [package_hdr10] ffmpeg not on PATH; skipping HDR10-HEVC packaging ^(soft-skip, exit 5^).
@@ -60,24 +89,21 @@ IF ERRORLEVEL 1 (
     echo [package_hdr10] upgrade ffmpeg or run the recipe by hand on a host with ffmpeg ^>=5.0 ^(see README^).
     EXIT /B 5
 )
-
-REM File-size sanity check
-SET "SIZE_MSG="
-SET "PKG_R10=%R10%"
-SET "PKG_W=%W%"
-SET "PKG_H=%H%"
-FOR /F "usebackq delims=" %%B IN (`powershell -NoProfile -Command "$w = $env:PKG_W -as [int64]; $h = $env:PKG_H -as [int64]; if ($w -le 0 -or $h -le 0) { return }; $bpf = $w * $h * 4; $b = (Get-Item -LiteralPath $env:PKG_R10).Length; $r = [int64]$b %% $bpf; $fc = ([int64]$b - $r) / $bpf; if ($fc -eq 0) { 'TOOSMALL ' + $b + ' ' + $bpf } elseif ($r -ne 0) { 'MISMATCH ' + $b + ' ' + $bpf + ' ' + $fc + ' ' + $r }"`) DO SET "SIZE_MSG=%%B"
-IF DEFINED SIZE_MSG (
-    FOR /F "tokens=1,2,3,4,5" %%A IN ("%SIZE_MSG%") DO (
-        IF "%%A"=="TOOSMALL" (
-            echo [package_hdr10] WARNING: %R10% is only %%B bytes but %W%x%H% RGB10A2 needs ^>= %%C bytes/frame. 1>&2
-            echo [package_hdr10]          Check that width/height match TrueHDREffectApp's actual output. 1>&2
-        )
-        IF "%%A"=="MISMATCH" (
-            echo [package_hdr10] WARNING: %R10% is %%B bytes, not a whole multiple of %W%x%H%x4=%%C bytes/frame ^(%%D full frames + %%E trailing bytes^). 1>&2
-            echo [package_hdr10]          If the resulting .mp4 looks garbled, verify width/height match what TrueHDREffectApp wrote. 1>&2
-        )
-    )
+ffmpeg -hide_banner -encoders 2>NUL | findstr /R /C:" libx265 " >NUL
+IF ERRORLEVEL 1 (
+    echo [package_hdr10] this ffmpeg was built without the libx265 encoder;
+    echo [package_hdr10] skipping HDR10-HEVC packaging ^(soft-skip, exit 5^). Raw .r10 still available at %R10%.
+    echo [package_hdr10] install an ffmpeg ^>=5.0 build that includes libx265 ^(see README^) and re-run.
+    EXIT /B 5
+)
+REM With an 8-bit-only libx265, ffmpeg falls back to yuv420p and exits 0 with
+REM an 8-bit HEVC Main stream, so require yuv420p10le support.
+ffmpeg -hide_banner -h encoder=libx265 2>NUL | findstr /C:"Supported pixel formats" | findstr /C:" yuv420p10le" >NUL
+IF ERRORLEVEL 1 (
+    echo [package_hdr10] this ffmpeg's libx265 does not support yuv420p10le ^(8-bit-only x265^);
+    echo [package_hdr10] skipping HDR10-HEVC packaging ^(soft-skip, exit 5^). Raw .r10 still available at %R10%.
+    echo [package_hdr10] install an ffmpeg ^>=5.0 build with a 10-bit libx265 ^(see README^) and re-run.
+    EXIT /B 5
 )
 
 SET "MP4=%R10:.r10=.mp4%"
@@ -108,4 +134,17 @@ IF NOT "%FFMPEG_RC%"=="0" (
     echo [package_hdr10] ERROR: ffmpeg failed ^(rc=%FFMPEG_RC%^); raw .r10 still available at %R10% 1>&2
     ENDLOCAL & EXIT /B 4
 )
-ENDLOCAL
+
+REM ffmpeg can exit 0 while leaving a missing or 0-byte output; catch cheaply.
+IF NOT EXIST "%MP4%" (
+    echo [package_hdr10] ERROR: ffmpeg exited 0 but "%MP4%" was not produced 1>&2
+    ENDLOCAL & EXIT /B 4
+)
+SET "EMPTY_MP4="
+FOR %%A IN ("%MP4%") DO IF %%~zA EQU 0 SET "EMPTY_MP4=1"
+IF DEFINED EMPTY_MP4 (
+    DEL /Q "%MP4%" 2>NUL
+    echo [package_hdr10] ERROR: ffmpeg exited 0 but "%MP4%" is empty 1>&2
+    ENDLOCAL & EXIT /B 4
+)
+ENDLOCAL & EXIT /B 0

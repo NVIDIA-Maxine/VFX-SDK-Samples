@@ -23,7 +23,7 @@
 # TrueHDREffectApp #
 ####################
 
-set(REQUIRED_FEATURES nvVFXTrueHDR:1.3.0.0)
+set(REQUIRED_FEATURES nvVFXTrueHDR:1.3.1.0)
 foreach(REQUIRED_FEATURE_AND_VERSION IN LISTS REQUIRED_FEATURES)
   verify_app_feature_dependency(${REQUIRED_FEATURE_AND_VERSION} RESULT)
   if(NOT RESULT)
@@ -46,7 +46,12 @@ else()
     setup_env.sh)
 endif()
 
-set(SOURCE_FILES TrueHDREffectApp.cpp)
+set(SOURCE_FILES
+  TrueHDREffectApp.cpp
+  ${VFXSDKSampleApps_UTILS_DIR}/unicodeUtf8Utils.cpp
+  ${VFXSDKSampleApps_UTILS_DIR}/unicodeUtf8Utils.h
+  ${VFXSDKSampleApps_UTILS_DIR}/imageIO.cpp
+  ${VFXSDKSampleApps_UTILS_DIR}/imageIO.h)
 
 add_executable(TrueHDREffectApp README.md ${SOURCE_FILES})
 

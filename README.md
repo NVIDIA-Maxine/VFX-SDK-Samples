@@ -43,6 +43,7 @@ In order to access and compile the sample applications, the following prerequisi
 
 - Microsoft Visual Studio 2022 (MSVC17.0) or later: https://visualstudio.microsoft.com/downloads/
   - Ensure the **Desktop development with C++** workload is selected and installed
+  - On Windows on Arm (ARM64), use Visual Studio 2022 version 17.4 or later, the first version that builds natively on ARM64
 
 ### NVIDIA VFX SDK
 
@@ -74,6 +75,66 @@ Initialize git-lfs:
   - `git lfs install`
   - `git lfs pull`
 
+### Using AI coding agents
+
+This repository includes [Agent Skills](https://agentskills.io) in `skills/` that help AI coding agents
+install the VFX SDK, run the sample applications, add VFX SDK features to your own applications, and troubleshoot
+errors. The skills support the same platforms as the SDK; see [Requirements](#requirements).
+
+| Skill                                                                  | Use it when you want to                                           |
+| ---------------------------------------------------------------------- | ----------------------------------------------------------------- |
+| [`ai4m-vfx-sdk-setup`](skills/ai4m-vfx-sdk-setup/SKILL.md)               | Install the VFX SDK and its features, and build the samples       |
+| [`ai4m-vfx-sdk-run`](skills/ai4m-vfx-sdk-run/SKILL.md)                   | Run a sample application on your own video, image, or webcam      |
+| [`ai4m-vfx-sdk-dev`](skills/ai4m-vfx-sdk-dev/SKILL.md)                   | Add VFX SDK features to your own C or C++ application             |
+| [`ai4m-vfx-sdk-troubleshoot`](skills/ai4m-vfx-sdk-troubleshoot/SKILL.md) | Diagnose build errors, crashes, wrong output, or slow performance |
+
+If you haven't installed the VFX SDK yet, start with `ai4m-vfx-sdk-setup`, which walks you through installing the SDK and
+the features each sample requires.
+
+#### Install the skills
+
+The agent skills are in the `skills/` folder. From the repository root, copy them
+into the folder used by your agent:
+
+**Codex** and other agents that read `.agents/skills/`:
+
+Windows (Command Prompt):
+
+```bat
+xcopy skills\* .agents\skills\ /E /I /Y
+```
+
+Linux:
+
+```sh
+mkdir -p .agents/skills
+cp -R skills/. .agents/skills/
+```
+
+**Claude Code**, which reads `.claude/skills/`:
+
+Windows (Command Prompt):
+
+```bat
+xcopy skills\* .claude\skills\ /E /I /Y
+```
+
+Linux:
+
+```sh
+mkdir -p .claude/skills
+cp -R skills/. .claude/skills/
+```
+
+#### Try it out
+
+- "Set up the VFX SDK on my Windows 11 machine and build VideoSuperResEffectApp."
+- "Make my_video.mp4 twice as big with video super resolution."
+- "Write a C++ tool that removes noise from a video with the VFX SDK."
+- "CMake says VideoSuperResEffectApp is skipped because a required feature is missing. How do I fix it?"
+
+Each skill is signed (`skill.oms.sig`) and includes a `skill-card.md` that describes what it does.
+
 Building and running
 --------------------
 
@@ -95,6 +156,19 @@ cmake.exe --build build --config Release
 
 Replace `</path/to/VFX_SDK>` with the root path of your VFX SDK installation.
 
+### Build applications - Windows on Arm - Command prompt
+
+On a Windows on Arm (ARM64) machine, in a Developer Command Prompt for your installed Visual Studio version:
+
+```
+cd VFX-SDK-Samples
+cmake.exe -S . -B build -DVFXSDK_ROOT=</path/to/VFX_SDK>
+cmake.exe --build build --config Release
+```
+
+CMake selects the newest installed Visual Studio and targets ARM64 natively. To pin a specific version, add
+`-G "Visual Studio 17 2022"` or `-G "Visual Studio 18 2026"`.
+
 ### Run applications - Windows - Command prompt
 
 To run the sample applications, use the provided wrapper scripts `run_<app name>_<mode>.bat`, which set required
@@ -105,6 +179,14 @@ For example, to run AigsEffectApp with webcam input, built in Release configurat
 ```
 cd build\apps\AigsEffectApp\Release
 run_aigseffectapp_webcam.bat
+```
+
+**Non-ASCII file names:** For non-ASCII file paths, switch the console to UTF-8 (code page 65001) before running
+the launcher:
+
+```
+chcp 65001
+run_<name>.bat
 ```
 
 ### Build applications - Windows - GUI
@@ -152,6 +234,16 @@ run_aigseffectapp_webcam.sh
 ```
 
 
+Video Output Codecs
+-------------------
+
+OpenCV has no universal list of supported FourCC codes for `--codec=<fourcc>`. Support depends on the video backend,
+installed encoders, and output container. Selecting a FourCC does not install or enable an encoder.
+Verify the output codec and pixel format when a specific format is required.
+
+See the VideoWriter documentation for [OpenCV 3.4](https://docs.opencv.org/3.4/dd/d9e/classcv_1_1VideoWriter.html)
+or [OpenCV 4.x](https://docs.opencv.org/4.x/dd/d9e/classcv_1_1VideoWriter.html).
+
 Triton - Linux Only
 -------------------
 
@@ -186,6 +278,8 @@ On **Windows on Arm (WoA, e.g. RTX Spark)**, the following sample apps support m
 - `AigsEffectApp` / `BatchAigsEffectApp` (AI Green Screen)
 - `RelightingEffectApp` (Relighting; also uses Green Screen for matte generation)
 - `DenoiseEffectApp` / `BatchDenoiseEffectApp` (Webcam Denoising)
+- `DeinterlacingEffectApp` (Video Deinterlacing)
+- `DownscaleEffectApp` (Downscale)
 
 ### Model cache (WoA only)
 
@@ -240,45 +334,15 @@ An error like:
 
 ### Video codec error
 
-The video codec error message from OpenCV when running the applications in offline mode can be ignored. OpenCV should fall back to the default codec on both Windows and Linux. Some example error messages could be:
-"Could not open codec 'libopenh264': Unspecified error"
-"OpenCV: FFMPEG: tag 0x34363248/'H264' is not supported with codec id 27 and format 'mp4 / MP4 (MPEG-4 Part 14)'"
-
-### Color banding or flickering on Windows on Arm (OpenCV Media Foundation)
-
-On **Windows on Arm** (for example RTX Spark), webcam or file playback can show **horizontal color bands, chroma flicker, a green/magenta tint, or blocky artifacts that appear between keyframes**. This is an OpenCV **video I/O backend** issue, not a VFX SDK processing issue. Frames look correct in other players, and the same content is typically clean on Windows x64 or Linux.
-
-On Windows, `cv::VideoCapture` defaults to the **Microsoft Media Foundation (MSMF)** backend (`CAP_MSMF`). MSMF decodes YUV (often NV12) and converts to BGR through Media Foundation color converters and, by default, **hardware Media Foundation transforms**. That path is a frequent source of wrong colors and capture glitches:
-
-- [opencv/opencv#16957](https://github.com/opencv/opencv/issues/16957) — MSMF returns a corrupted/wrong image; **DirectShow (`CAP_DSHOW`) is clean**. Maintainers pointed at MSMF hardware-accelerated conversion (`CAP_PROP_MODE = 0` to disable it).
-- [opencv/opencv#17687](https://github.com/opencv/opencv/issues/17687) — MSMF hardware transforms are unreliable; OpenCV added `OPENCV_VIDEOIO_MSMF_ENABLE_HW_TRANSFORMS=0` to turn them off (see also the [OpenCV `CAP_MSMF` notes](https://docs.opencv.org/4.x/d4/d15/group__videoio__flags__base.html) and [MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS](https://learn.microsoft.com/en-us/windows/win32/medfound/mf-readwrite-enable-hardware-transforms)).
-- [Media Foundation H.264 decoder artifacts](https://stackoverflow.com/questions/41546721/media-foundation-webcam-video-h264-encode-decode-produces-artifacts-when-played) — decoded frames degrade between keyframes (banding / blocky chroma) and recover on the next IDR. That matches a Media Foundation decoder/converter problem rather than the VFX effect.
-
-**Preferred fix for video files:** use OpenCV’s **FFmpeg backend** (`CAP_FFMPEG`) instead of MSMF. FFmpeg performs decode and YUV→BGR conversion independently of Media Foundation.
-
-Official OpenCV **does not ship an ARM64 FFmpeg plugin** ([opencv/opencv#27399](https://github.com/opencv/opencv/issues/27399)); a default WoA OpenCV build therefore falls back to MSMF even when FFmpeg is requested. These samples already document how to build OpenCV 4.12 with a native ARM64 FFmpeg plugin (`opencv_videoio_ffmpeg4120.dll`). Follow [`external/README.md`](external/README.md) or run:
-
-```powershell
-cd external
-.\build-opencv-arm64.ps1
-```
-
-Confirm at runtime that the plugin loaded (not MSMF):
-
-```powershell
-$env:OPENCV_VIDEOIO_DEBUG = "1"
-$env:OPENCV_LOG_LEVEL = "DEBUG"
-```
-
-The FFmpeg `av*.dll` files must sit next to `opencv_world4120.dll` / `opencv_videoio_ffmpeg4120.dll`. If they are missing, OpenCV silently stays on MSMF. See also the FFmpeg notes in the Video Super Resolution and Video Frame Generation sample READMEs.
-
-**If you must stay on MSMF**, disable hardware transforms before launching the app:
-
-```powershell
-$env:OPENCV_VIDEOIO_MSMF_ENABLE_HW_TRANSFORMS = "0"
-```
-
-**For webcam input**, try DirectShow instead of MSMF. DirectShow is often cleaner than MSMF; it is not always available or complete on every WoA SKU, in which case disable MSMF hardware transforms as above.
+OpenCV may print messages such as `Could not open codec 'libopenh264': Unspecified error` or
+`tag 0x34363248/'H264' is not supported with codec id 27 and format 'mp4 / MP4 (MPEG-4 Part 14)'`
+and then fall back to another encoder, backend, or codec tag.
+If output was requested, check for an error such as `Cannot open "<file>" for video writing` and for a missing or empty output file.
+Some applications continue without output, so do not rely on exit status alone.
+On Windows the default H.264 output may use the Media Foundation encoder, which rejects sizes and frame rates
+above H.264 level 5.1 (about 1920x1080 at 120 fps or 2560x1440 at 60 fps). For high-frame-rate input, such as
+1440p at 240 fps, use another codec, for example FFV1 in an AVI file (`--codec=FFV1 --ext=avi` in DownscaleEffectApp).
+See [Video Output Codecs](#video-output-codecs).
 
 Documentation
 -------------
@@ -292,5 +356,6 @@ License
 -------
 
 - **Software license** - Refer to [LICENSE](LICENSE)
+- **Agent skills license** - Files under `skills/`: Refer to [skills/LICENSE](skills/LICENSE)
 - **Third party licenses** - Refer to [external/ThirdPartyLicenses.txt](external/ThirdPartyLicenses.txt)
 - **Sample data** - Refer to [resources/NVIDIA Sample Data License (2025.10.22).pdf](resources/NVIDIA%20Sample%20Data%20License%20(2025.10.22).pdf)

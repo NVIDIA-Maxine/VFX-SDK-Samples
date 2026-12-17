@@ -69,7 +69,6 @@ Please note:
 7. Typical use cases of the deblur mode are low-to-moderate QP encoded video with visible softness but intact structure; pre-processing for super-resolution pipelines; consumer camera footage with focus or lens softness issues; digitized archival content with inherent optical blur. It is NOT recommended for severe motion blur or artistic bokeh effects; noisy or heavily compressed inputs where deblurring amplifies artifacts.
 8. Typical use cases of the high-bitrate mode are high-bitrate natural and gaming video with minimal compression artifacts; detail restoration after downscaling or quality enhancement in pre-encode workflows. It is NOT recommended for heavily compressed or severely blurred content in which the underlying information is irrecoverable.
 9. 10-bit image input: Supply a 16-bit TIFF or PNG file (`--in_file`) to exercise the 10-bit (RGB10A2) VSR path. The app auto-detects the bit depth and selects the appropriate GPU buffer format. The output file will also be written as a 16-bit image when a 16-bit source is used. 10-bit video input is not supported in this sample — `cv::VideoCapture` decodes all video to 8-bit BGR regardless of source bit depth.
-10. Streaming modes 21 and 23 require an Ampere or newer GPU. Existing VSR modes remain supported on Turing GPUs.
 
 Required Features
 -----------------
@@ -111,16 +110,8 @@ These OpenCV instructions apply to Windows x64 builds using OpenCV 3.4.6. Other 
 
 #### OpenCV FFmpeg backend library
 
-There are no prebuilt OpenCV binaries with FFmpeg support for Windows on ARM. The x64 packages above cannot be used, so OpenCV has to be built from source on an ARM64 machine. That build/deploy flow produces `opencv_world4120.dll` plus a separate `opencv_videoio_ffmpeg4120.dll` plugin, which is the ARM64 counterpart of `opencv_ffmpeg346_64.dll`.
-
-[`external/README.md`](../../external/README.md) walks through the build step by step -- clone OpenCV, unpack the `winarm64` FFmpeg, configure with the native ARM64 toolchain, build, and deploy. `external/build-opencv-arm64.ps1` automates all of it:
-
-```powershell
-cd external
-.\build-opencv-arm64.ps1
-```
-
-The script runs only on an ARM64 host and stops with an error on x64. It leaves `opencv_world4120.dll`, `opencv_videoio_ffmpeg4120.dll`, and FFmpeg's `av*` runtime DLLs together in `external\opencv\arm64\bin`, where the sample app build picks up its OpenCV runtime.
+There are no prebuilt OpenCV binaries with FFmpeg support for Windows on ARM, so OpenCV FFMPEG plugin has to be built from source on an ARM64 machine. 
+[`external/README.md`](../../external/README.md) walks through the build step by step -- clone OpenCV, unpack the `winarm64` FFmpeg, configure with the native ARM64 toolchain, build, and deploy. `external/build-opencv-arm64.ps1` automates all of it.
 
 <a id="ffmpeg-command-line-tool-windows-arm64"></a>
 #### FFmpeg command-line tool
@@ -129,11 +120,7 @@ The `winarm64` FFmpeg package unpacked during that build also ships the command-
 
 ### Linux
 
-Install the FFmpeg command-line tools and libraries:
-
-```bash
-sudo apt install ffmpeg
-```
+[`build_samples.sh`](../../README.md#build-applications---linux---terminal) handles the dependencies for both the default and `--high-quality` video runner modes, including FFmpeg and OpenCV with FFmpeg support. No separate FFmpeg or OpenCV installation is required after the script completes successfully.
 
 Usage
 -----
@@ -171,10 +158,9 @@ VideoSuperResEffect Application Command-Line Reference
 | `--codec=<fourcc>`                    | The four-character code (FourCC) of the video codec of the output video file. The default value is `H264`. |
 | `--mode=<mode>`                       | For Video SuperRes, selects the quality level of the filter to be applied.<br><br>Supported modes:<br>- `0`: VSR_Bicubic<br>- `1`: VSR_Low<br>- `2`: VSR_Medium<br>- `3`: VSR_High<br>- `4`: VSR_Ultra<br>- `8`: Denoise_Low<br>- `9`: Denoise_Medium<br>- `10`: Denoise_High<br>- `11`: Denoise_Ultra<br>- `12`: Deblur_Low<br>- `13`: Deblur_Medium<br>- `14`: Deblur_High<br>- `15`: Deblur_Ultra<br>- `16`: HighBitrate_Low<br>- `17`: HighBitrate_Medium<br>- `18`: HighBitrate_High<br>- `19`: HighBitrate_Ultra<br>- `21`: Streaming_Medium<br>- `23`: Streaming_Ultra |
 | `--strength=<value>`                  | For Video SuperRes, sets the effect strength in the inclusive range `[0.0, 1.0]`. The default is `1.0`. |
-| `--use_pinned_memory[={true\|false}]` | Use `NVCV_CPU_PINNED` (page-locked) memory for input and output images instead of regular GPU memory. Can improve transfer throughput on some systems. Default is false. |
+| `--use_pinned_memory[={true\|false}]` | Use `NVCV_CPU_PINNED` (page-locked) memory for input and output images. Recommended on WoA (iGPU systems; shared CPU/GPU memory) to avoid extra host↔device copies. Default is false. |
 | `--progress`                          | Show per-frame progress as a percentage while processing a video file. |
 | `--verbose[={true\|false}]`           | Shows verbose output. |
-| `--debug`                             | Prints extra debugging information. |
 | `--help`                              | Displays help information. |
 | `--log=<file>`                        | Log SDK errors to a file, "stderr" (default), or "". |
 | `--log_level=<n>`                     | The desired log level: `0` (fatal), `1` (error; default), `2` (warning), or `3` (info). |

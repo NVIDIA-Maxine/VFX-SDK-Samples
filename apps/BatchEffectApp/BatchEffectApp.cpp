@@ -31,6 +31,7 @@
 #include "batchUtilities.h"
 #include "nvCVOpenCV.h"
 #include "unicodeUtf8Utils.h"
+#include "imageIO.h"
 #include "nvVFXTransfer.h"
 #include "nvVFXUpscale.h"
 #include "nvVideoEffects.h"
@@ -312,7 +313,7 @@ NvCV_Status BatchProcessImages(const char* effectName, const std::vector<const c
 
   // Read in the first image, to determine the resolution for init()
   BAIL_IF_FALSE(srcImages.size() > 0, err, NVCV_ERR_MISSINGINPUT);
-  ocv = cv::imread(srcImages[0]);
+  ocv = ReadImage(srcImages[0]);
   if (!ocv.data) {
     printf("Cannot read image file \"%s\"\n", srcImages[0]);
     BAIL(err, NVCV_ERR_READ);
@@ -329,7 +330,7 @@ NvCV_Status BatchProcessImages(const char* effectName, const std::vector<const c
 
   // Read the remaining images and transfer to the batch src
   for (i = 1; i < batchSize; ++i) {
-    ocv = cv::imread(srcImages[i]);
+    ocv = ReadImage(srcImages[i]);
     if (!ocv.data) {
       printf("Cannot read image file \"%s\"\n", srcImages[i]);
       BAIL(err, NVCV_ERR_READ);
@@ -360,7 +361,7 @@ NvCV_Status BatchProcessImages(const char* effectName, const std::vector<const c
     char fileName[1024];
     snprintf(fileName, sizeof(fileName), outfilePattern, i);
     BAIL_IF_ERR(err = TransferFromNthImage(i, &app._dst, &nvx, 255.f, app._stream, &app._stg));
-    if (!cv::imwrite(fileName, ocv)) {
+    if (!WriteImage(fileName, ocv)) {
       printf("Cannot write image file \"%s\"\n", fileName);
       BAIL(err, NVCV_ERR_WRITE);
     }

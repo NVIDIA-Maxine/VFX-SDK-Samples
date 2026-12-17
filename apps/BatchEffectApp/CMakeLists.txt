@@ -48,7 +48,10 @@ set(BATCHEFFECTAPP_SRCS
   BatchEffectApp.cpp
   ${VFXSDKSampleApps_UTILS_DIR}/batchUtilities.cpp
   ${VFXSDKSampleApps_UTILS_DIR}/batchUtilities.h
-  ${VFXSDKSampleApps_UTILS_DIR}/unicodeUtf8Utils.cpp)
+  ${VFXSDKSampleApps_UTILS_DIR}/unicodeUtf8Utils.cpp
+  ${VFXSDKSampleApps_UTILS_DIR}/unicodeUtf8Utils.h
+  ${VFXSDKSampleApps_UTILS_DIR}/imageIO.cpp
+  ${VFXSDKSampleApps_UTILS_DIR}/imageIO.h)
 
 add_executable(BatchEffectApp README.md ${BATCHEFFECTAPP_SRCS})
 

@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2022-2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2022-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: MIT
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -321,13 +321,23 @@ NvCV_Status BatchProcess(const char* effectName, const std::vector<const char*>&
   // 2. Multiple frames from the same video stream should not be present in the same batch
   unsigned int num_video_streams = static_cast<unsigned int>(srcVideos.size());
   std::vector<unsigned> batch_indices(num_video_streams);  // store video index order in a batch
+  // input_links must outlive src_captures so that temp hard links aren't deleted while still open.
+  std::vector<TempFileRemover> input_links(num_video_streams);
   std::vector<cv::VideoCapture> src_captures(num_video_streams);
   std::vector<cv::VideoWriter> dst_writers(num_video_streams);
+  std::vector<std::string> native_outputs(num_video_streams);
+  std::vector<bool> rename_outputs(num_video_streams, false);
   std::vector<cv::Mat> frames(num_video_streams), frames_t_1(num_video_streams);
 
   // Open video file readers and writers
   for (unsigned int i = 0; i < num_video_streams; i++) {
-    src_captures[i].open(srcVideos[i]);
+    const std::string native_input = Utf8ToAnsiPath(srcVideos[i], &input_links[i].name);
+    if (native_input.empty()) {
+      printf("Error: Could not open video: \"%s\": the path cannot be expressed in the system code page\n",
+             srcVideos[i]);
+      BAIL(err, NVCV_ERR_READ);
+    }
+    src_captures[i].open(native_input);
     if (src_captures[i].isOpened() == false) BAIL(err, NVCV_ERR_READ);
 
     int width, height;
@@ -339,8 +349,15 @@ NvCV_Status BatchProcess(const char* effectName, const std::vector<const char*>&
     const int fourcc = StringToFourcc(codec);
     char fileName[1024];
     snprintf(fileName, sizeof(fileName), outfilePattern, i);
-    dst_writers[i].open(fileName, fourcc, fps, cv::Size2i(width, height), false);
-    if (dst_writers[i].isOpened() == false) BAIL(err, NVCV_ERR_WRITE);
+    bool needs_rename = false;  // std::vector<bool> elements have no bool*, so go through a local.
+    native_outputs[i] = Utf8ToAnsiWritePath(fileName, &needs_rename);
+    rename_outputs[i] = needs_rename;
+    if (native_outputs[i].empty() ||
+        !dst_writers[i].open(native_outputs[i], fourcc, fps, cv::Size2i(width, height), false)) {
+      rename_outputs[i] = false;
+      printf("Cannot open \"%s\" for video writing\n", fileName);
+      BAIL(err, NVCV_ERR_WRITE);
+    }
   }
 
   // Read in the first image, to determine the resolution for init()
@@ -391,7 +408,7 @@ NvCV_Status BatchProcess(const char* effectName, const std::vector<const char*>&
         printf(
             "Input video file \"%s\" %ux%u does not match %ux%u\n"
             "Batching requires all video frames to be of the same size\n",
-            srcVideos[active_video_count], nvcv_cpu.width, nvcv_cpu.height, src_width, src_height);
+            srcVideos[i], nvcv_cpu.width, nvcv_cpu.height, src_width, src_height);
         BAIL(err, NVCV_ERR_MISMATCH);
       }
       BAIL_IF_ERR(err = TransferToNthImage(active_video_count, &nvcv_cpu, &app->m_src, 1.f, app->m_stream, NULL));
@@ -407,7 +424,7 @@ NvCV_Status BatchProcess(const char* effectName, const std::vector<const char*>&
     for (unsigned int i = 0; i < batchsize; ++i) {
       int video_idx = batch_indices[i];
       cv::Mat display_frame;
-      BAIL_IF_ERR(err = app->GenerateNthOutputVizImage(video_idx, frames[video_idx], display_frame));
+      BAIL_IF_ERR(err = app->GenerateNthOutputVizImage(i, frames[video_idx], display_frame));
       dst_writers[video_idx] << display_frame;
     }
 
@@ -424,6 +441,18 @@ bail:
   }
   for (auto& writer : dst_writers) {
     if (writer.isOpened()) writer.release();
+  }
+
+  for (unsigned int i = 0; i < num_video_streams; i++) {
+    if (!rename_outputs[i]) continue;
+    char fileName[1024];
+    snprintf(fileName, sizeof(fileName), outfilePattern, i);
+    if (!AnsiRenameToUtf8(native_outputs[i].c_str(), fileName)) {
+      // Keep the written video under its temporary name rather than delete the only copy.
+      printf("Error: could not rename \"%s\" to \"%s\"; the output is left in \"%s\"\n",
+             native_outputs[i].c_str(), fileName, native_outputs[i].c_str());
+      if (NVCV_SUCCESS == err) err = NVCV_ERR_WRITE;
+    }
   }
   return err;
 }

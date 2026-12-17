@@ -32,6 +32,7 @@
 
 #include "nvCVOpenCV.h"
 #include "unicodeUtf8Utils.h"
+#include "imageIO.h"
 #include "nvVFXRelighting.h"
 #include "nvVideoEffects.h"
 #include "opencv2/opencv.hpp"
@@ -195,7 +196,6 @@ static void Usage() {
       "  --vfov=<num>                set the initial vertical field of view, in degrees (default 60)\n"
       "  --webcam[=(true|false)]     use a webcam as the input, rather than a file\n"
 #ifdef USE_TRITON
-      "  --use_triton[=(true|false)] use Triton server inference\n"
       "  --url=<URL>                 URL to the Triton server\n"
       "  --grpc[=(true|false)]       use gRPC for data transfer to the Triton server instead of CUDA shared memory.\n"
 #endif  // USE_TRITON
@@ -389,7 +389,7 @@ static NvCV_Status ReadImage(const char* file, NvCVImage_PixelFormat fmt, NvCVIm
   if (fmt > NVCV_YA) flags |= cv::IMREAD_COLOR;
   if (typ != NVCV_U8) flags |= cv::IMREAD_ANYDEPTH;
   if (fmt >= NVCV_RGBA) flags |= cv::IMREAD_ANYCOLOR;
-  ocv = cv::imread(file, flags);
+  ocv = ReadImage(file, flags);  // UTF-8 path; cv::imread would use the ANSI code page on Windows
   BAIL_IF_NULL(ocv.data, err, NVCV_ERR_READ);
   NVWrapperForCVMat(&ocv, &nvc);
   if (fmt == NVCV_FORMAT_UNKNOWN) fmt = nvc.pixelFormat;
@@ -785,7 +785,7 @@ NvCV_Status RelightApp::readBackground(const std::string& file) {
   } else {
     int color;
     if (!ReadColor(FLAG_inBg.c_str(), &color)) color = 0x808080;  // gray background image
-    ClearImage(color, &FLAG_useTritonGRPC ? &m_cBkg : &m_gBkg);
+    ClearImage(color, FLAG_useTritonGRPC ? &m_cBkg : &m_gBkg);
   }
   return NVCV_SUCCESS;
 }
@@ -974,13 +974,16 @@ RelightApp::Err RelightApp::processMovie(const std::string& in_file, const std::
   RelightApp::Err app_err = errNone;
   bool use_nominal_framerate = false;  // used for autorotate
   int async = 1;
+  TempFileRemover input_link;
   cv::VideoCapture src_reader;
   cv::VideoWriter writer, writer_mat;
-  NvCV_Status err;
+  NvCV_Status err = NVCV_SUCCESS;
+  std::string native_output, native_output_mat;  // Names the writers use; renamed at the end if they differ.
+  bool rename_output = false, rename_output_mat = false;
   unsigned frame_num;
   VideoInfo src_info;
 #ifdef USE_TRITON
-  NvVFX_TritonServer triton;
+  NvVFX_TritonServer triton = nullptr;  // The bail path disconnects this even if we never got as far as connecting
   NvVFX_StateObjectHandle reli_state = nullptr;
   async = 0;  // Triton needs to be run synchronously
 #endif        // USE_TRITON
@@ -1000,7 +1003,13 @@ RelightApp::Err RelightApp::processMovie(const std::string& in_file, const std::
 
   // Read input source image/webcam
   if (!FLAG_webcam && !in_file.empty()) {
-    src_reader.open(in_file);
+    const std::string native_input = Utf8ToAnsiPath(in_file.c_str(), &input_link.name);
+    if (native_input.empty()) {
+      printf("Error: Could not open video: \"%s\": the path cannot be expressed in the system code page\n",
+             in_file.c_str());
+      return errRead;
+    }
+    src_reader.open(native_input);
   } else {
     app_err = initCamera(src_reader);
     if (app_err != errNone) return app_err;
@@ -1064,15 +1073,29 @@ RelightApp::Err RelightApp::processMovie(const std::string& in_file, const std::
   CVWrapperForNvCVImage(&m_cMat, &m_cvOutputMat);  // m_cvOutputMat is an alias for m_cMat
 
   // If output file is specified, open a writer for writing the output video
-  if (!out_file.empty() && !writer.open(out_file, StringToFourcc(FLAG_codec), src_info.frameRate,
-                                        cv::Size(src_info.width, src_info.height))) {
-    printf("Cannot open \"%s\" for video writing\n", out_file.c_str());
-    if (!FLAG_show) return errWrite;
+  if (!out_file.empty()) {
+    native_output = Utf8ToAnsiWritePath(out_file.c_str(), &rename_output);
+    if (native_output.empty() || !writer.open(native_output, StringToFourcc(FLAG_codec), src_info.frameRate,
+                                              cv::Size(src_info.width, src_info.height))) {
+      rename_output = false;
+      printf("Cannot open \"%s\" for video writing\n", out_file.c_str());
+      if (!FLAG_show) return errWrite;
+    }
   }
-  if (!FLAG_outMat.empty() && !writer_mat.open(FLAG_outMat, StringToFourcc(FLAG_codec), src_info.frameRate,
-                                               cv::Size(src_info.width, src_info.height))) {
-    printf("Cannot open \"%s\" for video writing\n", out_file.c_str());
-    if (!FLAG_show) return errWrite;
+  if (!FLAG_outMat.empty()) {
+    native_output_mat = Utf8ToAnsiWritePath(FLAG_outMat.c_str(), &rename_output_mat);
+    if (native_output_mat.empty() ||
+        !writer_mat.open(native_output_mat, StringToFourcc(FLAG_codec), src_info.frameRate,
+                         cv::Size(src_info.width, src_info.height))) {
+      rename_output_mat = false;
+      printf("Cannot open \"%s\" for video writing\n", FLAG_outMat.c_str());
+      // Use goto bail, not a direct return: `writer` (the --out_file video) may already be open and
+      // pending its own ASCII temp-name rename; only bail: releases/renames it.
+      if (!FLAG_show) {
+        err = (NvCV_Status)errWrite;
+        goto bail;
+      }
+    }
   }
 
   // Set input and output parameters
@@ -1160,6 +1183,18 @@ bail:
   src_reader.release();
   if (writer.isOpened()) writer.release();
   if (writer_mat.isOpened()) writer_mat.release();
+  if (rename_output && !AnsiRenameToUtf8(native_output.c_str(), out_file.c_str())) {
+    // Keep the written video under its temporary name rather than delete the only copy.
+    printf("Error: could not rename \"%s\" to \"%s\"; the output is left in \"%s\"\n",
+           native_output.c_str(), out_file.c_str(), native_output.c_str());
+    if (NVCV_SUCCESS == err) err = NVCV_ERR_WRITE;
+  }
+  if (rename_output_mat && !AnsiRenameToUtf8(native_output_mat.c_str(), FLAG_outMat.c_str())) {
+    // Keep the written video under its temporary name rather than delete the only copy.
+    printf("Error: could not rename \"%s\" to \"%s\"; the output is left in \"%s\"\n",
+           native_output_mat.c_str(), FLAG_outMat.c_str(), native_output_mat.c_str());
+    if (NVCV_SUCCESS == err) err = NVCV_ERR_WRITE;
+  }
   if (FLAG_show) cv::destroyWindow(win_name);
 #ifdef USE_TRITON
   // TODO: Use unique_ptrs
@@ -1169,7 +1204,7 @@ bail:
     (void)NvVFX_Run(m_relightEff, false);
     (void)NvVFX_SynchronizeTriton(m_relightEff);
     reli_state = nullptr;
-    err = NvVFX_SetStateObjectHandleArray(m_relightEff, NVVFX_STATE, &reli_state);
+    (void)NvVFX_SetStateObjectHandleArray(m_relightEff, NVVFX_STATE, &reli_state);  // Must not clobber err
     NvVFX_DestroyEffect(m_relightEff);
     m_relightEff = nullptr;
   }
@@ -1182,6 +1217,14 @@ bail:
   return app_errFromVfxStatus(err);
 }
 
+// Prepend the output directory, if one was given, to a relative output file name
+static std::string ApplyOutDir(const std::string& file) {
+  if (file.empty() || FLAG_outDir.empty()) return file;
+  if (file[0] == '/' || file[0] == '\\' || (file.size() > 1 && file[1] == ':')) return file;  // already absolute
+  const char last = FLAG_outDir.back();
+  return FLAG_outDir + (last == '/' || last == '\\' ? "" : "/") + file;
+}
+
 static int SamplesMain(int argc, char** argv) {
   int nErrs = 0;
   RelightApp::Err err = RelightApp::errNone;
@@ -1191,6 +1234,7 @@ static int SamplesMain(int argc, char** argv) {
   if (nErrs == NVCV_ERR_HELP) {
     return 0;  // Usage() already printed in ParseMyArgs
   }
+  if (FLAG_debug || FLAG_verbose) printf("Running RelightingTritonClientApp\n");
   if (nErrs) {
     std::cerr << nErrs << " command line syntax problems\n";
   }
@@ -1217,6 +1261,8 @@ static int SamplesMain(int argc, char** argv) {
     std::cerr << "Please specify --out_file=XXX or --show\n";
     ++nErrs;
   }
+  FLAG_outFile = ApplyOutDir(FLAG_outFile);
+  FLAG_outMat = ApplyOutDir(FLAG_outMat);
 
   // Set app initial values
   app.setPan(FLAG_pan);

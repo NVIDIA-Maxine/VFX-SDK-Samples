@@ -33,6 +33,7 @@
 
 #include "nvCVOpenCV.h"
 #include "unicodeUtf8Utils.h"
+#include "imageIO.h"
 #include "nvVFXBackgroundBlur.h"
 #include "nvVFXGreenScreen.h"
 #include "nvVideoEffects.h"
@@ -648,7 +649,7 @@ static NvCV_Status WriteRGBA(const NvCVImage* bgr, const NvCVImage* a, const std
   if (NVCV_SUCCESS != err) return err;
   cv::Mat ocv;
   CVWrapperForNvCVImage(&bgra, &ocv);
-  return cv::imwrite(name, ocv) ? NVCV_SUCCESS : NVCV_ERR_WRITE;
+  return WriteImage(name, ocv) ? NVCV_SUCCESS : NVCV_ERR_WRITE;
 }
 
 FXApp::Err FXApp::processImage(const char* inFile, const char* outFile) {
@@ -668,7 +669,7 @@ FXApp::Err FXApp::processImage(const char* inFile, const char* outFile) {
   }
 
   if (!_eff) return errEffect;
-  _srcImg = cv::imread(inFile);
+  _srcImg = ReadImage(inFile);
   if (!_srcImg.data) return errRead;
 
   _dstImg = cv::Mat::zeros(_srcImg.size(), CV_8UC1);
@@ -707,8 +708,8 @@ FXApp::Err FXApp::processImage(const char* inFile, const char* outFile) {
       printf("%s: \"%s\"\n", NvCV_GetErrorStringFromCode(vfxErr), outFile);
       goto bail;
     }
-    ok = cv::imwrite(std::string(outFile) + "_segmentation_mask.png",
-                     _dstImg);  // save segmentation mask too
+    ok = WriteImage(std::string(outFile) + "_segmentation_mask.png",
+                    _dstImg);  // save segmentation mask too
     if (!ok) {
       printf("Error writing: \"%s_segmentation_mask.png\"\n", outFile);
       return errWrite;
@@ -729,8 +730,16 @@ FXApp::Err FXApp::processMovie(const char* inFile, const char* outFile) {
   NvCV_Status vfxErr = NVCV_SUCCESS;
   bool ok;
   cv::Mat result;
+  TempFileRemover input_link;
   cv::VideoCapture reader;
   cv::VideoWriter writer;
+  // cv::VideoWriter opens its file name in the ANSI code page on Windows, so it cannot write a UTF-8 name that the
+  // code page cannot represent. Utf8ToAnsiWritePath() returns the name to give the writer: outFile itself if it
+  // is representable (rename_output == false), else a temporary ASCII name with the same extension, in the same
+  // directory when possible (rename_output == true). The video is written to native_output, and at bail: the
+  // writer is closed and native_output is renamed to outFile. On Linux native_output == outFile always.
+  std::string native_output;
+  bool rename_output = false;
   unsigned frameNum;
   VideoInfo info;
   unsigned int modelBatch = 1;
@@ -739,7 +748,12 @@ FXApp::Err FXApp::processMovie(const char* inFile, const char* outFile) {
   if (outFile && !outFile[0]) outFile = nullptr;
 
   if (inFile) {
-    reader.open(inFile);
+    const std::string native_input = Utf8ToAnsiPath(inFile, &input_link.name);
+    if (native_input.empty()) {
+      printf("Error: Could not open video: \"%s\": the path cannot be expressed in the system code page\n", inFile);
+      return errRead;
+    }
+    reader.open(native_input);
   } else {
     reader.open(camIndex);
     if (!FLAG_camRes.empty()) {
@@ -772,36 +786,41 @@ FXApp::Err FXApp::processMovie(const char* inFile, const char* outFile) {
 
   GetVideoInfo(reader, (inFile ? inFile : "webcam"), &info);
 
-  if (outFile) {
-    ok = writer.open(outFile, StringToFourcc(FLAG_codec), info.frameRate, cv::Size(info.width, info.height));
-    if (!ok) {
-      printf("Cannot open \"%s\" for video writing\n", outFile);
-      outFile = nullptr;
-    }
-  }
-
-  unsigned int width = (unsigned int)reader.get(cv::CAP_PROP_FRAME_WIDTH);
-  unsigned int height = (unsigned int)reader.get(cv::CAP_PROP_FRAME_HEIGHT);
-
+  // Load the background before opening the writer: nothing is open yet, so a plain return is safe and a bad
+  // --bg_file does not leave an empty output video (or an ASCII temp file) behind.
   if (!FLAG_bgFile.empty()) {
-    _bgImg = cv::imread(FLAG_bgFile);
+    _bgImg = ReadImage(FLAG_bgFile);
     if (!_bgImg.data) {
       return errRead;
     } else {
       // Find the scale to resize background such that image can fit into
       // background
-      float scale = float(height) / float(_bgImg.rows);
-      if ((scale * _bgImg.cols) < float(width)) {
-        scale = float(width) / float(_bgImg.cols);
+      float scale = static_cast<float>(info.height) / static_cast<float>(_bgImg.rows);
+      if ((scale * _bgImg.cols) < static_cast<float>(info.width)) {
+        scale = static_cast<float>(info.width) / static_cast<float>(_bgImg.cols);
       }
       cv::Mat resizedBg;
       cv::resize(_bgImg, resizedBg, cv::Size(), scale, scale, cv::INTER_AREA);
 
       // Always crop from top left of background.
-      cv::Rect rect(0, 0, width, height);
+      cv::Rect rect(0, 0, info.width, info.height);
       _resizedCroppedBgImg = resizedBg(rect);
     }
   }
+
+  if (outFile) {
+    native_output = Utf8ToAnsiWritePath(outFile, &rename_output);
+    ok = !native_output.empty() &&
+         writer.open(native_output, StringToFourcc(FLAG_codec), info.frameRate, cv::Size(info.width, info.height));
+    if (!ok) {
+      rename_output = false;
+      printf("Cannot open \"%s\" for video writing\n", outFile);
+      outFile = nullptr;
+    }
+  }
+
+  unsigned int width = static_cast<unsigned int>(reader.get(cv::CAP_PROP_FRAME_WIDTH));
+  unsigned int height = static_cast<unsigned int>(reader.get(cv::CAP_PROP_FRAME_HEIGHT));
 
   const unsigned io_mem_space = FLAG_usePinnedMemory ? NVCV_CPU_PINNED : NVCV_GPU;
 
@@ -965,6 +984,15 @@ FXApp::Err FXApp::processMovie(const char* inFile, const char* outFile) {
   reader.release();
   if (outFile) writer.release();
 bail:
+  if (rename_output) {
+    writer.release();
+    if (!AnsiRenameToUtf8(native_output.c_str(), outFile)) {
+      // Keep the written video under its temporary name rather than delete the only copy.
+      printf("Error: could not rename \"%s\" to \"%s\"; the output is left in \"%s\"\n",
+             native_output.c_str(), outFile, native_output.c_str());
+      if (NVCV_SUCCESS == vfxErr) vfxErr = NVCV_ERR_WRITE;
+    }
+  }
   // Dealloc
   NvCVImage_Dealloc(&(_srcNvVFXImage));  // This is also called in the destructor, ...
   NvCVImage_Dealloc(&(_dstNvVFXImage));  // ... so is not necessary except in C code.

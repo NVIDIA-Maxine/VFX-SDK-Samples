@@ -70,6 +70,7 @@ Here are the flags:
 | `--out_file=<path>` | Output video files to be written. Specify a pattern that includes `%u` or `%d`. Default is `BatchOut_%02u.mp4`. |
 | `--model_dir=<path>` | The path to the directory that contains the models. |
 | `--mode=<value>`    | Selects the mode in which to run the application:<br><br>- `0`: Best quality.<br>- `1`: Fastest performance. |
+| `--debug`           | Prints extra debugging information. |
 | `--verbose`         | Shows verbose output. |
 | `--codec=<fourcc>`  | The four-character code (FourCC) for the desired codec. For example, `avc1` or `h264`. |
 | `--help`            | Displays help information. |
@@ -94,6 +95,7 @@ Here are the flags:
 | `--strength=<value>`  | The strength of the effect:<br><br>- `0`: Weak effect.<br>- `1`: Strong effect. |
 | `--batchsize=<value>` | The size of the batch (default `8`). |
 | `--model_dir=<path>`  | The path to the directory that contains the models. |
+| `--debug`             | Prints extra debugging information. |
 | `--verbose`           | Shows verbose output. |
 | `--help`              | Displays help information. |
 | `--cache_dir=<path>`  | Model cache directory (default: `model_dir/cache`). WoA only (e.g. RTX Spark). |

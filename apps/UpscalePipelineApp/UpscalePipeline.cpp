@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2020-2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2020-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: MIT
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -32,6 +32,7 @@
 
 #include "nvCVOpenCV.h"
 #include "unicodeUtf8Utils.h"
+#include "imageIO.h"
 #include "nvVFXUpscale.h"
 #include "nvVideoEffects.h"
 #include "opencv2/opencv.hpp"
@@ -68,7 +69,7 @@
 #define DEFAULT_CODEC "H264"
 #endif  // _WIN32
 
-bool FLAG_debug = false, FLAG_verbose = false, FLAG_show = false, FLAG_progress = false;
+bool FLAG_debug = false, FLAG_verbose = false, FLAG_show = false, FLAG_progress = false, FLAG_usePinnedMemory = false;
 int FLAG_resolution = 0, FLAG_arMode = 0, FLAG_logLevel = NVCV_LOG_ERROR;
 float FLAG_upscaleStrength = 0.2f;
 std::string FLAG_codec = DEFAULT_CODEC, FLAG_inFile, FLAG_outFile, FLAG_outDir, FLAG_modelDir, FLAG_log = "stderr";
@@ -149,7 +150,8 @@ static void Usage() {
       "  --debug                             print extra debugging information\n"
       "  --log=<file>                        log SDK errors to a file, \"stderr\" or \"\" (default stderr)\n"
       "  --log_level=<N>                     the desired log level: {0, 1, 2, 3} = {FATAL, ERROR, WARNING, INFO}, "
-      "respectively (default 1)\n");
+      "respectively (default 1)\n"
+      "  --use_pinned_memory[=(true|false)]  use NVCV_CPU_PINNED memory for the input and output image.\n");
 }
 
 static int ParseMyArgs(int argc, char** argv) {
@@ -159,21 +161,22 @@ static int ParseMyArgs(int argc, char** argv) {
     const char* arg = *argv;
     if (arg[0] != '-') {
       continue;
-    } else if ((arg[1] == '-') &&                                                 //
-               (GetFlagArgVal("verbose", arg, &FLAG_verbose) ||                   //
-                GetFlagArgVal("in", arg, &FLAG_inFile) ||                         //
-                GetFlagArgVal("in_file", arg, &FLAG_inFile) ||                    //
-                GetFlagArgVal("out", arg, &FLAG_outFile) ||                       //
-                GetFlagArgVal("out_file", arg, &FLAG_outFile) ||                  //
-                GetFlagArgVal("show", arg, &FLAG_show) ||                         //
-                GetFlagArgVal("ar_mode", arg, &FLAG_arMode) ||                    //
-                GetFlagArgVal("upscale_strength", arg, &FLAG_upscaleStrength) ||  //
-                GetFlagArgVal("resolution", arg, &FLAG_resolution) ||             //
-                GetFlagArgVal("model_dir", arg, &FLAG_modelDir) ||                //
-                GetFlagArgVal("codec", arg, &FLAG_codec) ||                       //
-                GetFlagArgVal("progress", arg, &FLAG_progress) ||                 //
-                GetFlagArgVal("debug", arg, &FLAG_debug) ||                       //
-                GetFlagArgVal("log", arg, &FLAG_log) ||                           //
+    } else if ((arg[1] == '-') &&                                                  //
+               (GetFlagArgVal("verbose", arg, &FLAG_verbose) ||                    //
+                GetFlagArgVal("in", arg, &FLAG_inFile) ||                          //
+                GetFlagArgVal("in_file", arg, &FLAG_inFile) ||                     //
+                GetFlagArgVal("out", arg, &FLAG_outFile) ||                        //
+                GetFlagArgVal("out_file", arg, &FLAG_outFile) ||                   //
+                GetFlagArgVal("show", arg, &FLAG_show) ||                          //
+                GetFlagArgVal("ar_mode", arg, &FLAG_arMode) ||                     //
+                GetFlagArgVal("upscale_strength", arg, &FLAG_upscaleStrength) ||   //
+                GetFlagArgVal("resolution", arg, &FLAG_resolution) ||              //
+                GetFlagArgVal("model_dir", arg, &FLAG_modelDir) ||                 //
+                GetFlagArgVal("codec", arg, &FLAG_codec) ||                        //
+                GetFlagArgVal("progress", arg, &FLAG_progress) ||                  //
+                GetFlagArgVal("debug", arg, &FLAG_debug) ||                        //
+                GetFlagArgVal("log", arg, &FLAG_log) ||                            //
+                GetFlagArgVal("use_pinned_memory", arg, &FLAG_usePinnedMemory) ||  //
                 GetFlagArgVal("log_level", arg, &FLAG_logLevel))) {
       continue;
     } else if (GetFlagArgVal("help", arg, &help)) {
@@ -435,6 +438,7 @@ bail:
 NvCV_Status FXApp::allocBuffers(unsigned width, unsigned height) {
   NvCV_Status vfxErr = NVCV_SUCCESS;
   int dstWidth;
+  const unsigned io_mem_space = FLAG_usePinnedMemory ? NVCV_CPU_PINNED : NVCV_GPU;
 
   if (_inited) return NVCV_SUCCESS;
 
@@ -453,12 +457,12 @@ NvCV_Status FXApp::allocBuffers(unsigned width, unsigned height) {
 
   BAIL_IF_ERR(vfxErr = NvVFX_SetF32(_upscaleEff, NVVFX_STRENGTH, FLAG_upscaleStrength));
   BAIL_IF_ERR(vfxErr = NvCVImage_Alloc(&_interGpuRGBAu8, _srcImg.cols, _srcImg.rows, NVCV_RGBA, NVCV_U8,
-                                       NVCV_INTERLEAVED, NVCV_GPU, 32));  // intermediate GPU
+                                       NVCV_INTERLEAVED, io_mem_space, 32));  // intermediate GPU / pinned
 
   BAIL_IF_ERR(vfxErr = NvCVImage_Alloc(&_dstGpuBuf, _dstImg.cols, _dstImg.rows, NVCV_RGBA, NVCV_U8, NVCV_INTERLEAVED,
-                                       NVCV_GPU, 32));  // dst GPU
-  NVWrapperForCVMat(&_srcImg, &_srcVFX);                // _srcVFX is an alias for _srcImg
-  NVWrapperForCVMat(&_dstImg, &_dstVFX);                // _dstVFX is an alias for _dstImg
+                                       io_mem_space, 32));  // dst GPU / pinned
+  NVWrapperForCVMat(&_srcImg, &_srcVFX);                    // _srcVFX is an alias for _srcImg
+  NVWrapperForCVMat(&_dstImg, &_dstVFX);                    // _dstVFX is an alias for _dstImg
 
 // #define ALLOC_TEMP_BUFFERS_AT_RUN_TIME    // Deferring temp buffer allocation is easier
 #ifndef ALLOC_TEMP_BUFFERS_AT_RUN_TIME       // Allocating temp buffers at load time avoids run time hiccups
@@ -477,7 +481,7 @@ FXApp::Err FXApp::processImage(const char* inFile, const char* outFile) {
   NvCV_Status vfxErr;
 
   if (!_upscaleEff) return errEffect;
-  _srcImg = cv::imread(inFile);
+  _srcImg = ReadImage(inFile);
   if (!_srcImg.data) return errRead;
 
   BAIL_IF_ERR(vfxErr = allocBuffers(_srcImg.cols, _srcImg.rows));
@@ -494,7 +498,7 @@ FXApp::Err FXApp::processImage(const char* inFile, const char* outFile) {
 
   if (outFile && outFile[0]) {
     if (IsLossyImageFile(outFile)) fprintf(stderr, "WARNING: JPEG output file format will reduce image quality\n");
-    if (!cv::imwrite(outFile, _dstImg)) {
+    if (!WriteImage(outFile, _dstImg)) {
       printf("Error writing: \"%s\"\n", outFile);
       return errWrite;
     }
@@ -512,12 +516,20 @@ FXApp::Err FXApp::processMovie(const char* inFile, const char* outFile) {
   CUstream stream = 0;
   FXApp::Err appErr = errNone;
   bool ok;
+  TempFileRemover input_link;
   cv::VideoWriter writer;
+  std::string native_output;  // Name the writer uses; renamed to outFile at the end if they differ.
+  bool rename_output = false;
   NvCV_Status vfxErr;
   unsigned frameNum;
   VideoInfo info;
 
-  cv::VideoCapture reader(inFile);
+  const std::string native_input = Utf8ToAnsiPath(inFile, &input_link.name);
+  if (native_input.empty()) {
+    printf("Error: Could not open video: \"%s\": the path cannot be expressed in the system code page\n", inFile);
+    return errRead;
+  }
+  cv::VideoCapture reader(native_input);
   if (!reader.isOpened()) {
     printf("Error: Could not open video: \"%s\"\n", inFile);
     return errRead;
@@ -532,8 +544,11 @@ FXApp::Err FXApp::processMovie(const char* inFile, const char* outFile) {
 
   if (outFile && !outFile[0]) outFile = nullptr;
   if (outFile) {
-    ok = writer.open(outFile, StringToFourcc(FLAG_codec), info.frameRate, cv::Size(_dstVFX.width, _dstVFX.height));
+    native_output = Utf8ToAnsiWritePath(outFile, &rename_output);
+    ok = !native_output.empty() && writer.open(native_output, StringToFourcc(FLAG_codec), info.frameRate,
+                                               cv::Size(_dstVFX.width, _dstVFX.height));
     if (!ok) {
+      rename_output = false;
       printf("Cannot open \"%s\" for video writing\n", outFile);
       outFile = nullptr;
       if (!_show) return errWrite;
@@ -572,6 +587,15 @@ FXApp::Err FXApp::processMovie(const char* inFile, const char* outFile) {
   reader.release();
   if (outFile) writer.release();
 bail:
+  if (rename_output) {
+    writer.release();
+    if (!AnsiRenameToUtf8(native_output.c_str(), outFile)) {
+      // Keep the written video under its temporary name rather than delete the only copy.
+      printf("Error: could not rename \"%s\" to \"%s\"; the output is left in \"%s\"\n",
+             native_output.c_str(), outFile, native_output.c_str());
+      if (NVCV_SUCCESS == vfxErr) vfxErr = NVCV_ERR_WRITE;
+    }
+  }
   return appErrFromVfxStatus(vfxErr);
 }
 
@@ -585,6 +609,7 @@ static int SamplesMain(int argc, char** argv) {
     Usage();
     return 0;
   }
+  if (FLAG_debug || FLAG_verbose) printf("Running UpscalePipelineApp\n");
   if (nErrs) std::cerr << nErrs << " command line syntax problems\n";
 
   {

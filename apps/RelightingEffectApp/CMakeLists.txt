@@ -44,7 +44,10 @@ endif()
 
 set(SOURCE_FILES
   RelightingEffectApp.cpp
-  ${VFXSDKSampleApps_UTILS_DIR}/unicodeUtf8Utils.cpp)
+  ${VFXSDKSampleApps_UTILS_DIR}/unicodeUtf8Utils.cpp
+  ${VFXSDKSampleApps_UTILS_DIR}/unicodeUtf8Utils.h
+  ${VFXSDKSampleApps_UTILS_DIR}/imageIO.cpp
+  ${VFXSDKSampleApps_UTILS_DIR}/imageIO.h)
 
 add_executable(RelightingEffectApp README.md ${SOURCE_FILES})
 

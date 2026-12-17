@@ -46,7 +46,10 @@ endif()
 
 set(AIGS_SAMPLE_SRCS
   AigsEffectApp.cpp
-  ${VFXSDKSampleApps_UTILS_DIR}/unicodeUtf8Utils.cpp)
+  ${VFXSDKSampleApps_UTILS_DIR}/unicodeUtf8Utils.cpp
+  ${VFXSDKSampleApps_UTILS_DIR}/unicodeUtf8Utils.h
+  ${VFXSDKSampleApps_UTILS_DIR}/imageIO.cpp
+  ${VFXSDKSampleApps_UTILS_DIR}/imageIO.h)
 
 add_executable(AigsEffectApp
   README.md

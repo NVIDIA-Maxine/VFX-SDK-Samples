@@ -31,6 +31,8 @@
 #include <vector>
 
 #include "nvCVOpenCV.h"
+#include "unicodeUtf8Utils.h"
+#include "imageIO.h"
 #include "nvVFXVideoFrameGeneration.h"
 #include "nvVideoEffects.h"
 #include "opencv2/opencv.hpp"
@@ -566,8 +568,11 @@ VideoFrameGenerationApp::Err VideoFrameGenerationApp::ProcessMovie(const char* i
   CUstream stream = 0;
   VideoFrameGenerationApp::Err app_err = errNone;
   bool ok = false;
+  TempFileRemover input_link;
   cv::VideoCapture reader;
   cv::VideoWriter writer;
+  std::string native_output;  // Name the writer uses; renamed to out_file at the end if they differ.
+  bool rename_output = false;
   NvCV_Status vfx_err = NVCV_SUCCESS;
   unsigned frame_num = 0;
   VideoInfo info{};
@@ -594,7 +599,12 @@ VideoFrameGenerationApp::Err VideoFrameGenerationApp::ProcessMovie(const char* i
   if (in_file && !in_file[0]) in_file = nullptr;
 
   if (in_file) {
-    reader.open(in_file);
+    const std::string native_input = Utf8ToAnsiPath(in_file, &input_link.name);
+    if (native_input.empty()) {
+      printf("Error: Could not open video: \"%s\": the path cannot be expressed in the system code page\n", in_file);
+      return errRead;
+    }
+    reader.open(native_input);
   }
 
   if (!reader.isOpened()) {
@@ -611,8 +621,11 @@ VideoFrameGenerationApp::Err VideoFrameGenerationApp::ProcessMovie(const char* i
 
   if (out_file && !out_file[0]) out_file = nullptr;
   if (out_file) {
-    ok = writer.open(out_file, StringToFourcc(FLAG_codec), writer_fps, cv::Size(m_dstVFX.width, m_dstVFX.height));
+    native_output = Utf8ToAnsiWritePath(out_file, &rename_output);
+    ok = !native_output.empty() && writer.open(native_output, StringToFourcc(FLAG_codec), writer_fps,
+                                               cv::Size(m_dstVFX.width, m_dstVFX.height));
     if (!ok) {
+      rename_output = false;
       printf("Cannot open \"%s\" for video writing\n", out_file);
       out_file = nullptr;
       if (!m_show) return errWrite;
@@ -657,7 +670,9 @@ VideoFrameGenerationApp::Err VideoFrameGenerationApp::ProcessMovie(const char* i
   // Read the first frame into m_prevImg
   if (!reader.read(m_prevImg) || m_prevImg.empty()) {
     printf("Error: Could not read first frame\n");
-    return errRead;
+    // Use goto bail, not a direct return: the writer (and its ASCII temp-name rename) may already be open.
+    vfx_err = (NvCV_Status)errRead;
+    goto bail;
   }
 
   // Write the first original frame
@@ -735,6 +750,15 @@ VideoFrameGenerationApp::Err VideoFrameGenerationApp::ProcessMovie(const char* i
   reader.release();
   if (out_file) writer.release();
 bail:
+  if (rename_output) {
+    writer.release();
+    if (!AnsiRenameToUtf8(native_output.c_str(), out_file)) {
+      // Keep the written video under its temporary name rather than delete the only copy.
+      printf("Error: could not rename \"%s\" to \"%s\"; the output is left in \"%s\"\n",
+             native_output.c_str(), out_file, native_output.c_str());
+      if (NVCV_SUCCESS == vfx_err) vfx_err = NVCV_ERR_WRITE;
+    }
+  }
   return AppErrFromVfxStatus(vfx_err);
 }
 
@@ -747,8 +771,8 @@ VideoFrameGenerationApp::Err VideoFrameGenerationApp::ProcessImagePair(const cha
   const unsigned num_intermediates =
       timestep_mode ? static_cast<unsigned>(FLAG_timesteps.size()) : (FLAG_multiplier > 0u ? FLAG_multiplier - 1u : 0);
 
-  const cv::Mat prev_input = cv::imread(prev_frame_path, cv::IMREAD_ANYDEPTH | cv::IMREAD_COLOR);
-  const cv::Mat curr_input = cv::imread(curr_frame_path, cv::IMREAD_ANYDEPTH | cv::IMREAD_COLOR);
+  const cv::Mat prev_input = ReadImage(prev_frame_path, cv::IMREAD_ANYDEPTH | cv::IMREAD_COLOR);
+  const cv::Mat curr_input = ReadImage(curr_frame_path, cv::IMREAD_ANYDEPTH | cv::IMREAD_COLOR);
   if (prev_input.empty() || curr_input.empty()) {
     printf("Error: Could not read 16-bit input frame pair\n");
     return errRead;
@@ -805,7 +829,7 @@ VideoFrameGenerationApp::Err VideoFrameGenerationApp::ProcessImagePair(const cha
     BAIL_IF_ERR(vfx_err = NvCVImage_Transfer(&m_dstGpuBuf, &m_dstVFX, 1.f, stream, &m_tmpVFX));
 
     const std::string frame_path = OutputFramePath(output_frame_path, k + 1u, num_intermediates);
-    if (!cv::imwrite(frame_path, m_dstImg)) {
+    if (!WriteImage(frame_path, m_dstImg)) {
       printf("Error writing output image: \"%s\"\n", frame_path.c_str());
       return errWrite;
     }
@@ -820,7 +844,7 @@ bail:
   return AppErrFromVfxStatus(vfx_err);
 }
 
-int main(int argc, char** argv) {
+static int SamplesMain(int argc, char** argv) {
   VideoFrameGenerationApp::Err fx_err = VideoFrameGenerationApp::errNone;
   int n_errs;
   VideoFrameGenerationApp app;
@@ -905,3 +929,19 @@ int main(int argc, char** argv) {
   if (fx_err) std::cerr << "Error: " << app.ErrorStringFromCode(fx_err) << std::endl;
   return (int)fx_err;
 }
+
+#ifdef _WIN32
+int wmain(int argc, wchar_t* wargv[]) {
+  std::vector<std::string> u8args(argc);
+  std::vector<char*> u8argv(argc);
+  for (int i = 0; i < argc; ++i) {
+    u8args[i] = WideToUtf8(wargv[i]);
+    u8argv[i] = &u8args[i][0];
+  }
+  return SamplesMain(argc, u8argv.data());
+}
+#else
+int main(int argc, char** argv) {
+  return SamplesMain(argc, argv);
+}
+#endif

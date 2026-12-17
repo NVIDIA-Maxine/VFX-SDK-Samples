@@ -14,8 +14,9 @@ DLL plus a *separate* `opencv_videoio_ffmpeg.dll` — so FFmpeg is never linked 
 **An ARM64 Windows host.** These instructions are native-only: cross-compiling from x64 is not
 supported here, and every step below assumes the machine you are typing on is Windows on ARM.
 
-* Visual Studio 2022 with **MSVC v143 – VS 2022 C++ ARM64/ARM64EC build tools**. VS 2019's ARM64
-  compiler has NEON bugs that break this build.
+* Visual Studio 2022 or later with its ARM64 build tools, such as **MSVC v143 – VS 2022 C++
+  ARM64/ARM64EC build tools** for Visual Studio 2022. VS 2019's ARM64 compiler has NEON bugs that
+  break this build.
 * Git and CMake 3.20 or newer on `PATH`.
 
 Run every command from this `external` directory — the relative paths in Step 3 depend on it.
@@ -30,8 +31,11 @@ Run every command from this `external` directory — the relative paths in Step 
 
 It is resumable: already-completed steps are skipped unless `-Force` is passed. Intermediates
 (`opencv-4.12.0`, `ffmpeg-arm64`, `build-opencv`, `install-opencv`) are left in this directory and
-can be deleted once `opencv/arm64` is populated. The rest of this document is what the script does,
-step by step.
+can be deleted once `opencv/arm64` is populated.
+
+## Manual build
+
+The rest of this document describes what the script does, step by step, for manually building the library.
 
 ---
 
@@ -69,7 +73,8 @@ cmake -S opencv-4.12.0 -B build-opencv -A ARM64 -T host=ARM64 `
   -DWITH_IPP=OFF -DBUILD_IPP_IW=OFF -DWITH_ITT=OFF -DBUILD_ITT=OFF `
   -DWITH_JASPER=OFF -DOPENCV_ENABLE_NONFREE=OFF -DWITH_CAROTENE=OFF `
   -DWITH_CUDA=OFF -DWITH_OPENCL=OFF -DCMAKE_DISABLE_FIND_PACKAGE_OpenCL=ON `
-  -DWITH_OBSENSOR=OFF
+  -DWITH_OBSENSOR=OFF `
+  -DOPENCV_EXTRA_CXX_FLAGS=/volatile:ms
 ```
 
 Read the compiler path in the configure output:
@@ -79,7 +84,7 @@ Read the compiler path in the configure output:
 ```
 
 `HostARM64/arm64` is correct. `Hostx86/arm64` means the ARM64 host tools are missing — install
-**MSVC v143 – VS 2022 C++ ARM64/ARM64EC build tools** in the Visual Studio Installer.
+the ARM64 build tools for your Visual Studio version in the Visual Studio Installer.
 
 Confirm FFmpeg detection too. Empty or absent versions mean it failed:
 

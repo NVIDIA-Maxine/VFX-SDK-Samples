@@ -87,16 +87,8 @@ These OpenCV instructions apply to Windows x64 builds using OpenCV 3.4.6. Other 
 
 #### OpenCV FFmpeg backend library
 
-There are no prebuilt OpenCV binaries with FFmpeg support for Windows on ARM. The x64 packages above cannot be used, so OpenCV has to be built from source on an ARM64 machine. That build/deploy flow produces `opencv_world4120.dll` plus a separate `opencv_videoio_ffmpeg4120.dll` plugin, which is the ARM64 counterpart of `opencv_ffmpeg346_64.dll`.
-
-[`external/README.md`](../../external/README.md) walks through the build step by step -- clone OpenCV, unpack the `winarm64` FFmpeg, configure with the native ARM64 toolchain, build, and deploy. `external/build-opencv-arm64.ps1` automates all of it:
-
-```powershell
-cd external
-.\build-opencv-arm64.ps1
-```
-
-The script runs only on an ARM64 host and stops with an error on x64. It leaves `opencv_world4120.dll`, `opencv_videoio_ffmpeg4120.dll`, and FFmpeg's `av*` runtime DLLs together in `external\opencv\arm64\bin`, where the sample app build picks up its OpenCV runtime.
+There are no prebuilt OpenCV binaries with FFmpeg support for Windows on ARM, so OpenCV FFMPEG plugin has to be built from source on an ARM64 machine. 
+[`external/README.md`](../../external/README.md) walks through the build step by step -- clone OpenCV, unpack the `winarm64` FFmpeg, configure with the native ARM64 toolchain, build, and deploy. `external/build-opencv-arm64.ps1` automates all of it.
 
 <a id="ffmpeg-command-line-tool-windows-arm64"></a>
 #### FFmpeg command-line tool
@@ -105,11 +97,7 @@ The `winarm64` FFmpeg package unpacked during that build also ships the command-
 
 ### Linux
 
-Install the FFmpeg command-line tools and libraries:
-
-```bash
-sudo apt install ffmpeg
-```
+[`build_samples.sh`](../../README.md#build-applications---linux---terminal) handles the dependencies for both the default and `--high-quality` video runner modes, including FFmpeg and OpenCV with FFmpeg support. No separate FFmpeg or OpenCV installation is required after the script completes successfully.
 
 Usage
 -----

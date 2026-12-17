@@ -1,0 +1,5 @@
+@echo off
+SETLOCAL
+SET "PATH=@OPENCV_PATH_STR@;@NVVFX_DYNAMIC_LIBRARY_DIRS@;%PATH%"
+"%~dp0DeinterlacingEffectApp.exe" --model_dir="@NVVFX_MODEL_DIR@" --in_file="%~dp0input_deinterlace.mp4" --field_order=tff --mode=field --show %*
+exit /b %ERRORLEVEL%

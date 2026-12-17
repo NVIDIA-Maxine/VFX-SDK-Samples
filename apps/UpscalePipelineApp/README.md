@@ -55,6 +55,7 @@ UpscalePipeline Application Command-Line Reference
 | `--verbose={true\|false}`      | Shows verbose output. |
 | `--debug={true\|false}`        | Prints extra debugging information. |
 | `--help`                       | Displays help information for the command. |
+| `--use_pinned_memory[={true\|false}]` | Use `NVCV_CPU_PINNED` (page-locked) memory for the Upscale input and output images. Recommended on WoA (iGPU systems; shared CPU/GPU memory) to avoid extra host↔device copies. Default is false. |
 | `--log=<file>`                 | Log SDK errors to a file, "stderr" (default), or "". |
 | `--log_level=<n>`              | The desired log level: `0` (fatal), `1` (error; default), `2` (warning), or `3` (info). |
 

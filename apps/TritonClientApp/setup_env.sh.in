@@ -127,7 +127,7 @@ then
 fi
 
 # Find feature library paths and add them to LD_LIBRARY_PATH
-_VFX_ROOT=$(cd $_VFX_LIB/..;pwd)
+_VFX_ROOT=$(cd "$_VFX_LIB/..";pwd)
 _FEATURE_PATHS=`findfeaturelibpaths "$_VFX_ROOT"`
 
 add_ldlibpath "$_FEATURE_PATHS"

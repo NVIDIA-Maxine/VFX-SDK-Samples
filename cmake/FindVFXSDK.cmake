@@ -98,6 +98,7 @@ if(NOT TARGET NVVideoEffects)
     add_library(NVCVImage STATIC
       ${VFXSDK_ROOT}/nvvfx/src/nvCVImageProxy.cpp
       ${VFXSDK_ROOT}/nvvfx/include/nvCVImage.h
+      ${VFXSDK_ROOT}/nvvfx/include/nvCVImage_version.h
       ${VFXSDK_ROOT}/nvvfx/include/nvCVStatus.h)
     target_include_directories(NVCVImage PUBLIC ${VFXSDK_ROOT}/nvvfx/include)
     set(NVCVImage_IMPORT_LIBRARY NVCVImage)

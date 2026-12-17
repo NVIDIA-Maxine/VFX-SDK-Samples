@@ -2,81 +2,113 @@
 
 . ./setup_env.sh
 
-INPUT_VIDEO=input_vsr_1.mp4
-# Due to OpenCV limitations in processing 10-bit video, the sample app supports 10-bit input through images only. To process 10-bit video, replace its OpenCV video decoding path with a decoder that preserves 10-bit frame data and pass those frames to the SDK.
-OUTPUT_VIDEO=output_vsr_video.mp4
-TEMP_VIDEO=output_vsr_video_temp.avi
+# Usage: ./run_videosuperreseffectapp_video.sh [--high-quality]
+#   (default)       The app writes each H.264 MP4 directly through OpenCV.
+#   --high-quality  The app writes a lossless ULRG AVI, then FFmpeg encodes it to H.264 MP4. See README.md.
+#
+# The example below is one line: run <input video> <output.mp4> <app arguments> || exit 1
+# To change it, edit INPUT_VIDEO, OUTPUT_VIDEO, or its app arguments. To add another run, copy the line and give the copy a different output name.
+# run passes --in_file and --out_file to the app (plus --codec=ULRG with --high-quality), so leave them out of <app arguments>.
 
+examples() {
+    INPUT_VIDEO=input_vsr_1.mp4
+    # Due to OpenCV limitations in processing 10-bit video, the sample app supports 10-bit input through images only. To process 10-bit video, replace its OpenCV video decoding path with a decoder that preserves 10-bit frame data and pass those frames to the SDK.
+    OUTPUT_VIDEO=output_vsr_video.mp4
+
+    # Upscale to 1080p with VSR High quality (mode 3)
+    run "$INPUT_VIDEO" "$OUTPUT_VIDEO" --resolution=1080 --mode=3 || exit 1
+}
+
+# ----------------------------------------------------------------------------
+# Helpers. Changing the examples above does not require edits below this line.
+# ----------------------------------------------------------------------------
+
+run() {
+    input_video=$1
+    output_video=$2
+    shift 2
+
+    if [ "$input_video" -ef "$output_video" ]; then
+        echo "The output \"$output_video\" must be a different file from the input."
+        return 1
+    fi
+
+    if [ -z "$high_quality" ]; then
+        # Default path - write H.264 directly without an intermediate or transcoding.
+        rm -f "$output_video"
+        if ! ./VideoSuperResEffectApp --in_file="$input_video" "$@" --out_file="$output_video"; then
+            echo "VideoSuperResEffectApp failed."
+            rm -f "$output_video"
+            return 1
+        fi
+        if [ ! -e "$output_video" ]; then
+            echo "VideoSuperResEffectApp did not create the output video"
+            return 1
+        fi
+        if [ ! -s "$output_video" ]; then
+            echo "VideoSuperResEffectApp created an empty output video"
+            echo "Consider rerunning this script with --high-quality to encode the output with FFmpeg."
+            echo "Review README.md and install the required dependencies before using --high-quality."
+            rm -f "$output_video"
+            return 1
+        fi
+        echo "Output video: \"$output_video\" was created successfully."
+        return 0
+    fi
+
+    # High-quality path - upscale to a lossless intermediate before encoding with FFmpeg.
+    if ! command -v ffmpeg >/dev/null 2>&1; then
+        echo "ffmpeg was not found on PATH. --high-quality needs FFmpeg to encode the output."
+        echo "Review README.md and install the required dependencies before using --high-quality."
+        return 1
+    fi
+    # The intermediate goes next to the output under a name that is not taken yet, so no existing file is replaced or deleted.
+    temp_video=${output_video%.*}_temp_$$.avi
+    attempt=0
+    while [ -e "$temp_video" ]; do
+        attempt=$((attempt + 1))
+        temp_video=${output_video%.*}_temp_$$_$attempt.avi
+    done
+    if ! ./VideoSuperResEffectApp --in_file="$input_video" "$@" --out_file="$temp_video" --codec=ULRG; then
+        echo "VideoSuperResEffectApp failed"
+        rm -f "$temp_video"
+        return 1
+    fi
+    if [ ! -e "$temp_video" ]; then
+        echo "VideoSuperResEffectApp did not create the intermediate video"
+        return 1
+    fi
+    if [ ! -s "$temp_video" ]; then
+        echo "VideoSuperResEffectApp created an empty intermediate video"
+        echo "Review README.md and verify that the required dependencies are installed."
+        rm -f "$temp_video"
+        return 1
+    fi
+
+    # Encode the lossless intermediate as H.264.
+    rm -f "$output_video"
+    if ! ffmpeg -hide_banner -loglevel error -y \
+        -i "$temp_video" -map 0:v:0 \
+        -c:v libx264 -crf 1 -pix_fmt yuv420p -an \
+        -movflags +faststart \
+        "$output_video"; then
+        echo "ffmpeg failed while creating \"$output_video\""
+        rm -f "$output_video" "$temp_video"
+        return 1
+    fi
+    rm -f "$temp_video"
+    if [ ! -s "$output_video" ]; then
+        echo "ffmpeg did not create a non-empty output video"
+        rm -f "$output_video"
+        return 1
+    fi
+    echo "Output video: \"$output_video\" was created successfully."
+}
+
+# Shell functions must be defined before they are called, so the script starts here.
 if [ -n "${1:-}" ] && [ "$1" != "--high-quality" ]; then
     echo "Usage: $0 [--high-quality]"
     exit 2
 fi
-
-# Default path - write H.264 directly without an intermediate or transcoding.
-if [ -z "${1:-}" ]; then
-    rm -f "$OUTPUT_VIDEO"
-    if ! ./VideoSuperResEffectApp \
-        --in_file="$INPUT_VIDEO" \
-        --out_file="$OUTPUT_VIDEO" \
-        --resolution=1080 \
-        --mode=3; then
-        echo "VideoSuperResEffectApp failed."
-        rm -f "$OUTPUT_VIDEO"
-        exit 1
-    fi
-    if [ ! -e "$OUTPUT_VIDEO" ]; then
-        echo "VideoSuperResEffectApp did not create the output video"
-        exit 1
-    fi
-    if [ ! -s "$OUTPUT_VIDEO" ]; then
-        echo "VideoSuperResEffectApp created an empty output video"
-        echo "Consider rerunning this script with --high-quality to encode the output with FFmpeg."
-        echo "Review README.md and install the required dependencies before using --high-quality."
-        rm -f "$OUTPUT_VIDEO"
-        exit 1
-    fi
-    echo "Output video: \"$OUTPUT_VIDEO\" was created successfully."
-    exit 0
-fi
-
-# High-quality path - upscale to a lossless intermediate before encoding with FFmpeg.
-rm -f "$TEMP_VIDEO"
-if ! ./VideoSuperResEffectApp \
-    --in_file="$INPUT_VIDEO" \
-    --out_file="$TEMP_VIDEO" \
-    --codec=ULRG \
-    --resolution=1080 \
-    --mode=3; then
-    echo "VideoSuperResEffectApp failed"
-    rm -f "$TEMP_VIDEO"
-    exit 1
-fi
-if [ ! -e "$TEMP_VIDEO" ]; then
-    echo "VideoSuperResEffectApp did not create the intermediate video"
-    exit 1
-fi
-if [ ! -s "$TEMP_VIDEO" ]; then
-    echo "VideoSuperResEffectApp created an empty intermediate video"
-    echo "Review README.md and verify that the required dependencies are installed."
-    rm -f "$TEMP_VIDEO"
-    exit 1
-fi
-
-# Encode the lossless intermediate as H.264.
-rm -f "$OUTPUT_VIDEO"
-if ! ffmpeg -hide_banner -loglevel error -y \
-    -i "$TEMP_VIDEO" -map 0:v:0 \
-    -c:v libx264 -crf 1 -pix_fmt yuv420p -an \
-    -movflags +faststart \
-    "$OUTPUT_VIDEO"; then
-    echo "ffmpeg failed while creating \"$OUTPUT_VIDEO\""
-    rm -f "$OUTPUT_VIDEO"
-    exit 1
-fi
-if [ ! -s "$OUTPUT_VIDEO" ]; then
-    echo "ffmpeg did not create a non-empty output video"
-    rm -f "$OUTPUT_VIDEO"
-    exit 1
-fi
-rm -f "$TEMP_VIDEO"
-echo "Output video: \"$OUTPUT_VIDEO\" was created successfully."
+high_quality=${1:-}
+examples

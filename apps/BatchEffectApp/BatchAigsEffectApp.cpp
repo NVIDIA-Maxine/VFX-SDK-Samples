@@ -64,7 +64,7 @@
 
 #define DEFAULT_CODEC "avc1"
 
-bool FLAG_verbose = false;
+bool FLAG_debug = false, FLAG_verbose = false;
 int FLAG_mode = 0;
 int FLAG_logLevel = NVCV_LOG_ERROR;
 std::string FLAG_log = "stderr";
@@ -151,6 +151,7 @@ static void Usage() {
       "\"BatchOut_%%02u.mp4\"\n"
       "  --model_dir=<path>    the path to the directory that contains the models\n"
       "  --mode=<value>        which model to pick for processing (default: 0)\n"
+      "  --debug               print extra debugging information\n"
       "  --verbose             verbose output\n"
       "  --codec=<fourcc>      the fourcc code for the desired codec (default " DEFAULT_CODEC
       ")\n"
@@ -169,7 +170,8 @@ static int ParseMyArgs(int argc, char** argv) {
     const char* arg = *argv;
     if (arg[0] == '-') {
       if (arg[1] == '-') {                                      // double-dash
-        if (GetFlagArgVal("verbose", arg, &FLAG_verbose) ||     //
+        if (GetFlagArgVal("debug", arg, &FLAG_debug) ||         //
+            GetFlagArgVal("verbose", arg, &FLAG_verbose) ||     //
             GetFlagArgVal("mode", arg, &FLAG_mode) ||           //
             GetFlagArgVal("model_dir", arg, &FLAG_modelDir) ||  //
             GetFlagArgVal("out_file", arg, &FLAG_outFile) ||    //
@@ -261,10 +263,20 @@ NvCV_Status BatchProcess(const char* effectName, unsigned int mode, const std::v
   unsigned maxBatchSize = numOfVideoStreams;
   std::vector<unsigned> batchIndices(maxBatchSize);  // store video index order in a batch
 
+  // input_links must outlive srcCaptures so that temp hard links aren't deleted while still open.
+  std::vector<TempFileRemover> input_links(numOfVideoStreams);
   std::vector<cv::VideoCapture> srcCaptures(numOfVideoStreams);
   std::vector<cv::VideoWriter> dstWriters(numOfVideoStreams);
+  std::vector<std::string> native_outputs(numOfVideoStreams);
+  std::vector<bool> rename_outputs(numOfVideoStreams, false);
   for (unsigned int i = 0; i < numOfVideoStreams; i++) {
-    srcCaptures[i].open(srcVideos[i]);
+    const std::string native_input = Utf8ToAnsiPath(srcVideos[i], &input_links[i].name);
+    if (native_input.empty()) {
+      printf("Error: Could not open video: \"%s\": the path cannot be expressed in the system code page\n",
+             srcVideos[i]);
+      BAIL(err, NVCV_ERR_READ);
+    }
+    srcCaptures[i].open(native_input);
     if (srcCaptures[i].isOpened() == false) BAIL(err, NVCV_ERR_READ);
 
     int width, height;
@@ -276,8 +288,15 @@ NvCV_Status BatchProcess(const char* effectName, unsigned int mode, const std::v
     const int fourcc = StringToFourcc(codec);
     char fileName[1024];
     snprintf(fileName, sizeof(fileName), outfilePattern, i);
-    dstWriters[i].open(fileName, fourcc, fps, cv::Size2i(width, height), false);
-    if (dstWriters[i].isOpened() == false) BAIL(err, NVCV_ERR_WRITE);
+    bool needs_rename = false;  // std::vector<bool> elements have no bool*, so go through a local.
+    native_outputs[i] = Utf8ToAnsiWritePath(fileName, &needs_rename);
+    rename_outputs[i] = needs_rename;
+    if (native_outputs[i].empty() ||
+        !dstWriters[i].open(native_outputs[i], fourcc, fps, cv::Size2i(width, height), false)) {
+      rename_outputs[i] = false;
+      printf("Cannot open \"%s\" for video writing\n", fileName);
+      BAIL(err, NVCV_ERR_WRITE);
+    }
   }
 
   // Read in the first image, to determine the resolution for init()
@@ -380,6 +399,18 @@ bail:
     if (writer.isOpened()) writer.release();
   }
 
+  for (unsigned int i = 0; i < numOfVideoStreams; i++) {
+    if (!rename_outputs[i]) continue;
+    char fileName[1024];
+    snprintf(fileName, sizeof(fileName), outfilePattern, i);
+    if (!AnsiRenameToUtf8(native_outputs[i].c_str(), fileName)) {
+      // Keep the written video under its temporary name rather than delete the only copy.
+      printf("Error: could not rename \"%s\" to \"%s\"; the output is left in \"%s\"\n",
+             native_outputs[i].c_str(), fileName, native_outputs[i].c_str());
+      if (NVCV_SUCCESS == err) err = NVCV_ERR_WRITE;
+    }
+  }
+
   return err;
 }
 
@@ -392,6 +423,7 @@ static int SamplesMain(int argc, char** argv) {
     Usage();
     return 0;
   }
+  if (FLAG_debug || FLAG_verbose) printf("Running BatchAigsEffectApp\n");
   if (nErrs) return nErrs;
 
   vfxErr = NvVFX_ConfigureLogger(FLAG_logLevel, FLAG_log.c_str(), nullptr, nullptr);

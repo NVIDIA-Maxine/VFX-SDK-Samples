@@ -44,7 +44,10 @@ endif()
 
 set(SOURCE_FILES
   DenoiseEffectApp.cpp
-  ${VFXSDKSampleApps_UTILS_DIR}/unicodeUtf8Utils.cpp)
+  ${VFXSDKSampleApps_UTILS_DIR}/unicodeUtf8Utils.cpp
+  ${VFXSDKSampleApps_UTILS_DIR}/unicodeUtf8Utils.h
+  ${VFXSDKSampleApps_UTILS_DIR}/imageIO.cpp
+  ${VFXSDKSampleApps_UTILS_DIR}/imageIO.h)
 
 add_executable(DenoiseEffectApp README.md ${SOURCE_FILES})
 

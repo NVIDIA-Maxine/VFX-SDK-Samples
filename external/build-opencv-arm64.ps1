@@ -112,23 +112,24 @@ function ConvertTo-CMakePath([string]$Path) {
     return $Path.Replace("\", "/")
 }
 
-# VC 17 (VS 2022) installs under ARM64\vc17\{bin,lib}. VC 18 installs under ARM64\{bin,lib}.
+# OpenCV builds may install beneath bin, ARM\bin, or compiler-specific ARM/ARM64 paths.
 function Resolve-OpenCvInstallBin {
     param(
         [string]$Prefix,
         [string]$WorldDllName,
         [string]$GeneratorName
     )
-    $vc17Bin = Join-Path $Prefix "ARM64\vc17\bin"
-    $vc18Bin = Join-Path $Prefix "ARM64\bin"
+    $vc17Bins = @("ARM\vc17\bin", "ARM64\vc17\bin")
+    $vc18Bins = @("ARM\vc18\bin", "ARM64\vc18\bin", "ARM\bin", "ARM64\bin")
+    $fallbackBins = @("ARM\bin", "ARM64\bin", "bin", "ARM\vc17\bin", "ARM64\vc17\bin", "ARM\vc18\bin", "ARM64\vc18\bin")
 
-    # A VC 17 tree that was rebuilt with VC 18 (or the reverse) leaves both folders behind, so the
-    # requested generator decides which one wins.
-    $candidates = if ($GeneratorName -match "Visual Studio 17") { @($vc17Bin, $vc18Bin) } else { @($vc18Bin, $vc17Bin) }
-    foreach ($candidate in $candidates) {
+    # Prefer the requested compiler layout, then check generic and alternate layouts.
+    $preferredBins = if ($GeneratorName -match "Visual Studio 17") { $vc17Bins } else { $vc18Bins }
+    foreach ($relativePath in @(($preferredBins + $fallbackBins) | Select-Object -Unique)) {
+        $candidate = Join-Path $Prefix $relativePath
         if (Test-Path (Join-Path $candidate $WorldDllName)) { return $candidate }
     }
-    throw "No $WorldDllName found under $Prefix. Expected ARM64\vc17\bin (VC 17) or ARM64\bin (VC 18). Check the build log above."
+    throw "No $WorldDllName found under $Prefix. Expected bin, ARM\bin, ARM\vc17\bin, ARM\vc18\bin, or the equivalent ARM64 layout. Check the build log above."
 }
 
 Assert-Arm64Host
@@ -204,7 +205,13 @@ try {
     if ($Force -and (Test-Path $buildDir)) {
         Remove-Item $buildDir -Recurse -Force
     }
-    if (Test-Path (Join-Path $buildDir "CMakeCache.txt")) {
+    $cmakeCache = Join-Path $buildDir "CMakeCache.txt"
+    if ((Test-Path $cmakeCache) -and
+        -not (Select-String -LiteralPath $cmakeCache -Pattern 'OPENCV_EXTRA_CXX_FLAGS.*/volatile:ms' -Quiet -ErrorAction SilentlyContinue)) {
+        Write-Warning "$buildDir was configured without /volatile:ms; discarding it so it is reconfigured."
+        Remove-Item $buildDir -Recurse -Force
+    }
+    if (Test-Path $cmakeCache) {
         Write-Skip "$buildDir is already configured"
     } else {
         $cmakeArgs = @("-S", $sourceDir, "-B", $buildDir, "-A", "ARM64", "-T", "host=ARM64")
@@ -225,7 +232,8 @@ try {
             "-DWITH_IPP=OFF", "-DBUILD_IPP_IW=OFF", "-DWITH_ITT=OFF", "-DBUILD_ITT=OFF",
             "-DWITH_JASPER=OFF", "-DOPENCV_ENABLE_NONFREE=OFF", "-DWITH_CAROTENE=OFF",
             "-DWITH_CUDA=OFF", "-DWITH_OPENCL=OFF", "-DCMAKE_DISABLE_FIND_PACKAGE_OpenCL=ON",
-            "-DWITH_OBSENSOR=OFF"
+            "-DWITH_OBSENSOR=OFF",
+            "-DOPENCV_EXTRA_CXX_FLAGS=/volatile:ms"
         )
 
         $configureLog = Invoke-Native cmake $cmakeArgs

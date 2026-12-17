@@ -66,7 +66,7 @@
   } while (0)
 #define NVCV_ERR_HELP 411
 
-bool FLAG_verbose = false;
+bool FLAG_debug = false, FLAG_verbose = false;
 float FLAG_strength = 0.f;
 int FLAG_mode = 0, FLAG_resolution = 0, FLAG_batchSize = 8, FLAG_logLevel = NVCV_LOG_ERROR;
 std::string FLAG_outFile, FLAG_modelDir, FLAG_log = "stderr", FLAG_cacheDir;
@@ -147,6 +147,7 @@ static void Usage() {
       "  --strength=<value>    strength of denoising [0-1]\n"
       "  --model_dir=<path>    the path to the directory that contains the models\n"
       "  --batchsize=<value>   size of the batch (default: 8)\n"
+      "  --debug               print extra debugging information\n"
       "  --verbose             verbose output\n"
       "  --log=<file>          log SDK errors to a file, \"stderr\" or \"\" (default stderr)\n"
       "  --log_level=<N>       the desired log level: {0, 1, 2, 3} = {FATAL, ERROR, WARNING, INFO}, respectively "
@@ -163,11 +164,13 @@ static int ParseMyArgs(int argc, char** argv) {
     const char* arg = *argv;
     if (arg[0] == '-') {
       if (arg[1] == '-') {                                        // double-dash
-        if (GetFlagArgVal("verbose", arg, &FLAG_verbose) ||       //
+        if (GetFlagArgVal("debug", arg, &FLAG_debug) ||           //
+            GetFlagArgVal("verbose", arg, &FLAG_verbose) ||       //
             GetFlagArgVal("strength", arg, &FLAG_strength) ||     //
             GetFlagArgVal("mode", arg, &FLAG_mode) ||             //
             GetFlagArgVal("model_dir", arg, &FLAG_modelDir) ||    //
             GetFlagArgVal("out_file", arg, &FLAG_outFile) ||      //
+            GetFlagArgVal("batchsize", arg, &FLAG_batchSize) ||   //
             GetFlagArgVal("batch_size", arg, &FLAG_batchSize) ||  //
             GetFlagArgVal("log", arg, &FLAG_log) ||               //
             GetFlagArgVal("log_level", arg, &FLAG_logLevel) ||    //
@@ -176,6 +179,9 @@ static int ParseMyArgs(int argc, char** argv) {
           continue;
         } else if (GetFlagArgVal("help", arg, &help)) {  // --help
           return NVCV_ERR_HELP;
+        } else {
+          printf("Unknown flag ignored: \"%s\"\n", arg);
+          continue;
         }
       } else {  // single dash
         for (++arg; *arg; ++arg) {
@@ -249,13 +255,32 @@ NvCV_Status BatchProcess(const char* effectName, const std::vector<const char*>&
   unsigned srcWidth, srcHeight, dstHeight;
 
   unsigned int numOfVideoStreams = static_cast<unsigned int>(srcVideos.size());
+
+  // Every video must get a slot in the batch, otherwise the ones that do not are never read.
+  if (batchSize < numOfVideoStreams) {
+    printf("Batch size %u is smaller than the number of input videos %u; using %u\n", batchSize, numOfVideoStreams,
+           numOfVideoStreams);
+    batchSize = numOfVideoStreams;
+  }
+
+  std::vector<unsigned> batchIndices(batchSize);  // the video each slot of the batch was filled from
   std::vector<NvVFX_StateObjectHandle> arrayOfStates(numOfVideoStreams);
   std::vector<NvVFX_StateObjectHandle> batchOfStates(batchSize);
 
+  // input_links must outlive srcCaptures so that temp hard links aren't deleted while still open.
+  std::vector<TempFileRemover> input_links(numOfVideoStreams);
   std::vector<cv::VideoCapture> srcCaptures(numOfVideoStreams);
   std::vector<cv::VideoWriter> dstWriters(numOfVideoStreams);
+  std::vector<std::string> native_outputs(numOfVideoStreams);
+  std::vector<bool> rename_outputs(numOfVideoStreams, false);
   for (unsigned int i = 0; i < numOfVideoStreams; i++) {
-    srcCaptures[i].open(srcVideos[i]);
+    const std::string native_input = Utf8ToAnsiPath(srcVideos[i], &input_links[i].name);
+    if (native_input.empty()) {
+      printf("Error: Could not open video: \"%s\": the path cannot be expressed in the system code page\n",
+             srcVideos[i]);
+      BAIL(err, NVCV_ERR_READ);
+    }
+    srcCaptures[i].open(native_input);
     if (srcCaptures[i].isOpened() == false) BAIL(err, NVCV_ERR_READ);
 
     int width, height;
@@ -267,8 +292,15 @@ NvCV_Status BatchProcess(const char* effectName, const std::vector<const char*>&
     const int fourcc_h264 = cv::VideoWriter::fourcc('a', 'v', 'c', '1');
     char fileName[1024];
     snprintf(fileName, sizeof(fileName), outfilePattern, i);
-    dstWriters[i].open(fileName, fourcc_h264, fps, cv::Size2i(width, height));
-    if (dstWriters[i].isOpened() == false) BAIL(err, NVCV_ERR_WRITE);
+    bool needs_rename = false;  // std::vector<bool> elements have no bool*, so go through a local.
+    native_outputs[i] = Utf8ToAnsiWritePath(fileName, &needs_rename);
+    rename_outputs[i] = needs_rename;
+    if (native_outputs[i].empty() ||
+        !dstWriters[i].open(native_outputs[i], fourcc_h264, fps, cv::Size2i(width, height))) {
+      rename_outputs[i] = false;
+      printf("Cannot open \"%s\" for video writing\n", fileName);
+      BAIL(err, NVCV_ERR_WRITE);
+    }
   }
 
   // Read in the first image, to determine the resolution for init()
@@ -296,32 +328,40 @@ NvCV_Status BatchProcess(const char* effectName, const std::vector<const char*>&
                                   NVCV_U8, NVCV_CHUNKY, NVCV_CPU, 0));
   CVWrapperForNvCVImage(&nvx2, &ocv2);
   for (int j = 0;; j++) {
+    unsigned activeVideoCount = 0;  // how many videos have not ended and still need to be processed
     for (unsigned int i = 0; i < batchSize; i++) {
       int capIdx = i % numOfVideoStreams;  // interlacing frames from different video stream, but can in any order
+      if (!srcCaptures[capIdx].isOpened()) continue;  // if video ended, we do not count
       srcCaptures[capIdx] >> ocv1;
-      if (ocv1.empty()) goto bail;
-      batchOfStates[i] = arrayOfStates[capIdx];
+      if (ocv1.empty()) {
+        srcCaptures[capIdx].release();  // if video ended, we close it and do not count
+        continue;
+      }
+      batchIndices[activeVideoCount] = capIdx;
+      batchOfStates[activeVideoCount] = arrayOfStates[capIdx];
 
       NVWrapperForCVMat(&ocv1, &nvx1);
       if (!(nvx1.width == srcWidth && nvx1.height == srcHeight)) {
         printf(
             "Input video file \"%s\" %ux%u does not match %ux%u\n"
             "Batching requires all video frames to be of the same size\n",
-            srcVideos[i], nvx1.width, nvx1.height, srcWidth, srcHeight);
+            srcVideos[capIdx], nvx1.width, nvx1.height, srcWidth, srcHeight);
         BAIL(err, NVCV_ERR_MISMATCH);
       }
-      BAIL_IF_ERR(err = TransferToNthImage(i, &nvx1, &app._src, 1.f / 255.f, app._stream, &app._stg));
+      BAIL_IF_ERR(err = TransferToNthImage(activeVideoCount, &nvx1, &app._src, 1.f / 255.f, app._stream, &app._stg));
       ocv1.release();
+      activeVideoCount++;
     }
+    if (activeVideoCount == 0) goto bail;  // all videos have been processed
 
-    // Run batch
-    BAIL_IF_ERR(
-        err = NvVFX_SetU32(app._eff, NVVFX_BATCH_SIZE, (unsigned)batchSize));  // The batchSize can change every Run
+    // Run batch, over the slots that videos which have not ended were read into
+    BAIL_IF_ERR(err = NvVFX_SetU32(app._eff, NVVFX_BATCH_SIZE,
+                                   activeVideoCount));  // The batchSize can change every Run
     BAIL_IF_ERR(err = NvVFX_SetStateObjectHandleArray(app._eff, NVVFX_STATE, batchOfStates.data()));
     BAIL_IF_ERR(err = NvVFX_Run(app._eff, 0));
 
-    for (unsigned int i = 0; i < batchSize; ++i) {
-      int writerIdx = i % numOfVideoStreams;
+    for (unsigned int i = 0; i < activeVideoCount; ++i) {
+      int writerIdx = batchIndices[i];
       BAIL_IF_ERR(err = TransferFromNthImage(i, &app._dst, &nvx2, 255.f, app._stream, &app._stg));
       dstWriters[writerIdx] << ocv2;
     }
@@ -340,6 +380,18 @@ bail:
   for (auto& writer : dstWriters) {
     if (writer.isOpened()) writer.release();
   }
+
+  for (unsigned int i = 0; i < numOfVideoStreams; i++) {
+    if (!rename_outputs[i]) continue;
+    char fileName[1024];
+    snprintf(fileName, sizeof(fileName), outfilePattern, i);
+    if (!AnsiRenameToUtf8(native_outputs[i].c_str(), fileName)) {
+      // Keep the written video under its temporary name rather than delete the only copy.
+      printf("Error: could not rename \"%s\" to \"%s\"; the output is left in \"%s\"\n",
+             native_outputs[i].c_str(), fileName, native_outputs[i].c_str());
+      if (NVCV_SUCCESS == err) err = NVCV_ERR_WRITE;
+    }
+  }
   return err;
 }
 
@@ -352,6 +404,7 @@ static int SamplesMain(int argc, char** argv) {
     Usage();
     return 0;
   }
+  if (FLAG_debug || FLAG_verbose) printf("Running BatchDenoiseEffectApp\n");
   if (nErrs) return nErrs;
 
   if (!(FLAG_strength >= 0.0f && FLAG_strength <= 1.0f)) {

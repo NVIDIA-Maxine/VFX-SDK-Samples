@@ -32,6 +32,8 @@
 #include <vector>
 
 #include "nvCVOpenCV.h"
+#include "unicodeUtf8Utils.h"
+#include "imageIO.h"
 #include "nvVFXTrueHDR.h"
 #include "nvVideoEffects.h"
 #include "opencv2/opencv.hpp"
@@ -126,9 +128,12 @@ static void Usage() {
   printf(
       "TrueHDREffectApp [args ...]\n"
       "  where args is:\n"
-      "  --in_file=<path>           input 8-bit SDR file to be processed (image, any video container\n"
-      "                             OpenCV can decode, or - with --in_raw_rgba8 - a concatenated raw\n"
-      "                             RGBA8 byte stream)\n"
+      "  --in_file=<path>           input file: image (.bmp/.jpg/.png/.tif/.tiff), video (any\n"
+      "                             container OpenCV can decode), or - with --in_raw_rgba8 - a raw\n"
+      "                             RGBA8 byte stream. 16-bit TIFF/PNG auto-selects the 10-bit\n"
+      "                             input path; 8-bit images, video, and raw RGBA8 use the 8-bit\n"
+      "                             path. Other decoded bit depths are rejected. Must be full-range\n"
+      "                             gamma-2.2 Rec.709 SDR (see README).\n"
       "  --out_file=<path>          path (including extension) for the headerless raw HDR10 output;\n"
       "                             written verbatim. The stream is packed RGB10A2 (4 bytes/pixel,\n"
       "                             no row padding, no container header). Dimensions match --in_file.\n"
@@ -216,13 +221,32 @@ static bool HasOneOfTheseSuffixes(const char* str, ...) {
 }
 
 static bool IsImageFile(const char* str) {
-  return HasOneOfTheseSuffixes(str, ".bmp", ".jpg", ".jpeg", ".png", nullptr);
+  return HasOneOfTheseSuffixes(str, ".bmp", ".jpg", ".jpeg", ".png", ".tif", ".tiff", nullptr);
+}
+
+// std::ifstream/std::ofstream open file names in the ANSI code page on Windows (narrow-char overloads);
+// use the MSVC wchar_t* extension with a UTF-8-decoded wide path instead. No-op on other platforms,
+// where narrow paths are already interpreted as UTF-8 by the OS.
+#ifdef _MSC_VER
+static std::wstring StreamPath(const std::string& name) { return Utf8ToWide(name.c_str()); }
+#else   // !_MSC_VER
+static const std::string& StreamPath(const std::string& name) { return name; }
+#endif  // _MSC_VER
+
+// std::remove opens the file name in the ANSI code page on Windows; _wremove with a UTF-8-decoded
+// wide path avoids that.
+static int Utf8FileRemove(const char* path) {
+#ifdef _MSC_VER
+  return _wremove(Utf8ToWide(path).c_str());
+#else   // !_MSC_VER
+  return std::remove(path);
+#endif  // _MSC_VER
 }
 
 // Returns true if the file exists and is readable as a regular file.
 static bool FileExists(const char* path) {
   if (!path || !*path) return false;
-  std::ifstream probe(path, std::ios::binary);
+  std::ifstream probe(StreamPath(path), std::ios::binary);
   return probe.is_open();
 }
 
@@ -335,9 +359,9 @@ struct TrueHDRApp {
   NvCV_Status WriteRawHDR10Frame(std::ofstream& fp, CUstream stream);
 
   NvVFX_Handle m_eff = nullptr;
-  cv::Mat m_srcImg;        // CPU BGR U8 (cv::imread / cv::VideoCapture target).
-  NvCVImage m_srcGpuBuf;   // GPU RGBA U8 interleaved - snippet input.
-  NvCVImage m_dstGpuBuf;   // GPU (or pinned) RGB10A2 P32 - snippet output.
+  cv::Mat m_srcImg;        // CPU BGR U8, or U16 for a 16-bit still (cv::imread / cv::VideoCapture target).
+  NvCVImage m_srcGpuBuf;   // GPU effect input: RGBA U8 (8-bit) or RGB10A2 P32 (16-bit still).
+  NvCVImage m_dstGpuBuf;   // GPU (or pinned) RGB10A2 P32 - effect output.
   NvCVImage m_srcVFX;      // NvCVImage alias for m_srcImg.
   NvCVImage m_tmpVFX;      // NvCVImage_Transfer staging.
   NvCVImage m_dstHDRHost;  // Host staging for fwrite (unused with --use_pinned_memory).
@@ -405,10 +429,21 @@ NvCV_Status TrueHDRApp::AllocBuffers(unsigned width, unsigned height) {
     BAIL_IF_NULL(m_srcImg.data, vfx_err, NVCV_ERR_MEMORY);
   }
 
-  // Output dims must match input. RGB10A2 P32 has no cv::Mat equivalent, so we
+  // Pick the input surface from the decoded source depth: CV_16U (16-bit still)
+  // -> RGB10A2 (10-bit path); everything else -> RGBA8. TrueHDR auto-detects its
+  // I/O mode from the surface format, so no encoding selector is set.
+  if (m_srcImg.depth() == CV_16U) {
+    if (FLAG_verbose) printf("Info: 16-bit source detected, using 10-bit (RGB10A2) TrueHDR input path.\n");
+    BAIL_IF_ERR(vfx_err = NvCVImage_Alloc(&m_srcGpuBuf, m_srcImg.cols, m_srcImg.rows, NVCV_RGB10A2, NVCV_P32,
+                                          NVCV_INTERLEAVED, io_mem_space, 32));
+  } else {
+    BAIL_IF_ERR(vfx_err = NvCVImage_Alloc(&m_srcGpuBuf, m_srcImg.cols, m_srcImg.rows, NVCV_RGBA, NVCV_U8,
+                                          NVCV_INTERLEAVED, io_mem_space, 32));
+  }
+
+  // Output dims must match input. Output is always HDR10 packed RGB10A2
+  // regardless of input bit depth; RGB10A2 P32 has no cv::Mat equivalent, so we
   // write it directly to disk instead of round-tripping through OpenCV.
-  BAIL_IF_ERR(vfx_err = NvCVImage_Alloc(&m_srcGpuBuf, m_srcImg.cols, m_srcImg.rows, NVCV_RGBA, NVCV_U8,
-                                        NVCV_INTERLEAVED, io_mem_space, 32));
   BAIL_IF_ERR(vfx_err = NvCVImage_Alloc(&m_dstGpuBuf, m_srcImg.cols, m_srcImg.rows, NVCV_RGB10A2, NVCV_P32,
                                         NVCV_INTERLEAVED, io_mem_space, 32));
   if (io_mem_space != NVCV_CPU_PINNED) {
@@ -430,7 +465,7 @@ bail:
 
 std::string TrueHDRApp::OpenHDR10Stream(const char* out_path, std::ofstream& fp) const {
   std::string fname = (out_path && *out_path) ? out_path : "output.r10";
-  fp.open(fname, std::ios::out | std::ios::binary | std::ios::trunc);
+  fp.open(StreamPath(fname), std::ios::out | std::ios::binary | std::ios::trunc);
   return fname;
 }
 
@@ -465,7 +500,10 @@ TrueHDRApp::Err TrueHDRApp::ProcessImage(const char* in_file, const char* out_fi
   NvCV_Status vfx_err;
   if (!m_eff) return errEffect;
 
-  m_srcImg = cv::imread(in_file);
+  // ANYDEPTH preserves 16-bit stills as CV_16UC3 for the 10-bit path; 8-bit
+  // decodes as CV_8UC3. IMREAD_COLOR forces 3-channel BGR, so only the
+  // component type (U8 vs U16) varies.
+  m_srcImg = ReadImage(in_file, cv::IMREAD_ANYDEPTH | cv::IMREAD_COLOR);
   if (!m_srcImg.data) {
     if (!FileExists(in_file)) {
       printf(
@@ -476,13 +514,26 @@ TrueHDRApp::Err TrueHDRApp::ProcessImage(const char* in_file, const char* out_fi
       printf(
           "Error: could not decode \"%s\" as an image.\n"
           "  File exists but its format is not a recognized image or the file is corrupt.\n"
-          "  Supported image extensions: .bmp, .jpg, .jpeg, .png.\n"
+          "  Supported image extensions: .bmp, .jpg, .jpeg, .png, .tif, .tiff.\n"
           "  For video, use a container OpenCV can decode via its selected backend\n"
           "  (e.g., .mp4, .avi, .mov, .mkv).\n"
           "  For raw RGBA8 streams, add --in_raw_rgba8=WxH.\n",
           in_file);
     }
     return errRead;
+  }
+
+  // IMREAD_ANYDEPTH can also decode floating-point stills (e.g. a 32-bit float
+  // TIFF) as CV_32F. Only 8-bit and 16-bit integer sources are supported: 8-bit
+  // routes to the RGBA8 input path, 16-bit to the RGB10A2 path.
+  if (m_srcImg.depth() != CV_8U && m_srcImg.depth() != CV_16U) {
+    printf(
+        "Error: unsupported pixel format in \"%s\".\n"
+        "  Only 8-bit and 16-bit integer stills are supported (e.g. 8-bit\n"
+        "  BMP/JPG/PNG/TIFF, 16-bit PNG/TIFF). Floating-point images such as a\n"
+        "  32-bit float TIFF are not supported.\n",
+        in_file);
+    return errPixelFormat;
   }
 
   BAIL_IF_ERR(vfx_err = AllocBuffers(m_srcImg.cols, m_srcImg.rows));
@@ -515,6 +566,7 @@ TrueHDRApp::Err TrueHDRApp::ProcessMovie(const char* in_file, const char* out_fi
   constexpr float kIdentityScale = 1.f;
   constexpr int kAsyncRun = 1;
   CUstream stream = 0;
+  TempFileRemover input_link;
   cv::VideoCapture reader;
   // Declared up-front: goto bail must not cross std::ofstream's non-trivial init.
   std::ofstream hdr_fp;
@@ -525,7 +577,12 @@ TrueHDRApp::Err TrueHDRApp::ProcessMovie(const char* in_file, const char* out_fi
   if (in_file && !in_file[0]) in_file = nullptr;
 
   if (in_file) {
-    reader.open(in_file);
+    const std::string native_input = Utf8ToAnsiPath(in_file, &input_link.name);
+    if (native_input.empty()) {
+      printf("Error: Could not open video: \"%s\": the path cannot be expressed in the system code page\n", in_file);
+      return errRead;
+    }
+    reader.open(native_input);
   } else {
     std::cerr << "Please specify --in_file=<path>\n";
     return errFlag;
@@ -544,7 +601,7 @@ TrueHDRApp::Err TrueHDRApp::ProcessMovie(const char* in_file, const char* out_fi
           "  Supported input:\n"
           "    - Video containers OpenCV can decode via its selected backend\n"
           "      (e.g., .mp4, .avi, .mov, .mkv)\n"
-          "    - Still images (extension-based): .bmp, .jpg, .jpeg, .png\n"
+          "    - Still images (extension-based): .bmp, .jpg, .jpeg, .png, .tif, .tiff\n"
           "    - Raw RGBA8 stream: add --in_raw_rgba8=WxH\n"
           "  Formats like .gif and .webp are not supported by this app.\n",
           in_file);
@@ -611,7 +668,7 @@ TrueHDRApp::Err TrueHDRApp::ProcessMovie(const char* in_file, const char* out_fi
             "  Container opened, but the decoder returned no frames. Common cause:\n"
             "  the video codec/profile is not supported by the platform decoder.\n",
             in_file, info.frameCount);
-    if (out_file) std::remove(out_file);  // don't leave a 0-byte artifact
+    if (out_file) Utf8FileRemove(out_file);  // don't leave a 0-byte artifact
     return errRead;
   }
 
@@ -644,7 +701,7 @@ TrueHDRApp::Err TrueHDRApp::ProcessRaw(const char* in_file, const char* out_file
     return errFlag;
   }
 
-  in_fp.open(in_file, std::ios::in | std::ios::binary);
+  in_fp.open(StreamPath(in_file), std::ios::in | std::ios::binary);
   if (!in_fp.is_open()) {
     printf("Error: Could not open raw input: \"%s\"\n", in_file);
     return errRead;
@@ -659,6 +716,13 @@ TrueHDRApp::Err TrueHDRApp::ProcessRaw(const char* in_file, const char* out_file
     printf("Error: raw file too small for one %dx%d RGBA8 frame (size=%lld, frame=%zu)\n",  //
            width, height, size_bytes, frame_bytes);
     return errRead;
+  }
+  if (static_cast<long long>(size_bytes) % static_cast<long long>(frame_bytes) != 0) {
+    const long long trailing = size_bytes % static_cast<long long>(frame_bytes);
+    fprintf(stderr,
+            "Warning: raw file size (%lld bytes) is not a whole multiple of %dx%dx4=%zu bytes/frame; "
+            "processing %lld full frames, ignoring %lld trailing bytes\n",
+            size_bytes, width, height, frame_bytes, frame_count, trailing);
   }
   if (FLAG_verbose) {
     printf("       file \"%s\"\n      width %4d\n     height %4d\nframe count %4lld\n",  //
@@ -711,7 +775,7 @@ bail:
   return AppErrFromVfxStatus(vfx_err);
 }
 
-int main(int argc, char** argv) {
+static int SamplesMain(int argc, char** argv) {
   TrueHDRApp::Err fx_err = TrueHDRApp::errNone;
   int n_errs;
   TrueHDRApp app;
@@ -756,3 +820,19 @@ int main(int argc, char** argv) {
   if (fx_err) std::cerr << "Error: " << app.ErrorStringFromCode(fx_err) << std::endl;
   return (int)fx_err;
 }
+
+#ifdef _WIN32
+int wmain(int argc, wchar_t* wargv[]) {
+  std::vector<std::string> u8args(argc);
+  std::vector<char*> u8argv(argc);
+  for (int i = 0; i < argc; ++i) {
+    u8args[i] = WideToUtf8(wargv[i]);
+    u8argv[i] = &u8args[i][0];
+  }
+  return SamplesMain(argc, u8argv.data());
+}
+#else
+int main(int argc, char** argv) {
+  return SamplesMain(argc, argv);
+}
+#endif
